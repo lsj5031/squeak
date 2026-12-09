@@ -3,6 +3,7 @@ package settings
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -60,6 +61,63 @@ func TestStoreReadsFileFromThePythonBot(t *testing.T) {
 	}
 	if prefs.Language != "" {
 		t.Fatalf("language = %q, want auto", prefs.Language)
+	}
+}
+
+func TestStoreStartsWithAnEmptyMapWhenTheFileIsCorrupt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "user_settings.json")
+	if err := os.WriteFile(path, []byte(`{"7": {"model": `), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("a corrupt file must not stop the bot: %v", err)
+	}
+	if got := store.Get(7).Model; got != DefaultModel {
+		t.Fatalf("model = %q, want the default", got)
+	}
+
+	if err := store.SetModel(7, "Systran/faster-whisper-tiny"); err != nil {
+		t.Fatalf("set model: %v", err)
+	}
+	reopened, err := New(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if got := reopened.Get(7).Model; got != "Systran/faster-whisper-tiny" {
+		t.Fatalf("model = %q after the repair", got)
+	}
+}
+
+func TestStoreKeepsEveryUpdateUnderConcurrentWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "user_settings.json")
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+
+	const users = 20
+	var wg sync.WaitGroup
+	for i := 0; i < users; i++ {
+		wg.Add(1)
+		go func(uid int64) {
+			defer wg.Done()
+			if err := store.SetModel(uid, "model"); err != nil {
+				t.Errorf("set model: %v", err)
+			}
+		}(int64(i + 1))
+	}
+	wg.Wait()
+
+	reopened, err := New(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	for i := 1; i <= users; i++ {
+		if got := reopened.Get(int64(i)).Model; got != "model" {
+			t.Fatalf("user %d lost the update: model = %q", i, got)
+		}
 	}
 }
 

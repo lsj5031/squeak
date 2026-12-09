@@ -22,7 +22,8 @@ type wavInfo struct {
 func splitWAV(data []byte, filename string, opt Options) ([]Chunk, error) {
 	info, err := parseWAV(data)
 	if err != nil {
-		return nil, err
+		// Not a plain WAV: the server can still try it whole.
+		return nil, ErrUnsupported
 	}
 	if info.format != 1 || info.blockAlign == 0 || info.sampleRate == 0 {
 		return nil, ErrUnsupported

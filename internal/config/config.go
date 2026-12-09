@@ -4,7 +4,9 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -25,19 +27,42 @@ type Config struct {
 func Load() (Config, error) {
 	loadDotEnv(".env")
 
-	cfg := Config{
-		TelegramToken:  os.Getenv("TELEGRAM_TOKEN"),
-		WhisperURL:     strings.TrimRight(envOr("WHISPER_URL", "http://localhost:18000/v1"), "/"),
-		WhisperAPIKey:  envOr("WHISPER_API_KEY", "dummy"),
-		SettingsFile:   envOr("SETTINGS_FILE", "user_settings.json"),
-		TelegramAPIURL: strings.TrimRight(os.Getenv("TELEGRAM_API_URL"), "/"),
+	whisperURL := strings.TrimRight(strings.TrimSpace(envOr("WHISPER_URL", "http://localhost:18000/v1")), "/")
+	if err := validateURL("WHISPER_URL", whisperURL); err != nil {
+		return Config{}, err
+	}
+
+	telegramAPIURL := strings.TrimRight(strings.TrimSpace(os.Getenv("TELEGRAM_API_URL")), "/")
+	if telegramAPIURL != "" {
+		if err := validateURL("TELEGRAM_API_URL", telegramAPIURL); err != nil {
+			return Config{}, err
+		}
+	}
+
+	settingsFile := strings.TrimSpace(os.Getenv("SETTINGS_FILE"))
+	if settingsFile == "" {
+		settingsFile = defaultSettingsFile()
 	}
 
 	uids, err := ParseUIDs(os.Getenv("ALLOWED_UIDS"))
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.AllowedUIDs = uids
+
+	// An empty WHISPER_API_KEY means "send no Authorization header".
+	apiKey := "dummy"
+	if value, ok := os.LookupEnv("WHISPER_API_KEY"); ok {
+		apiKey = value
+	}
+
+	cfg := Config{
+		TelegramToken:  strings.TrimSpace(os.Getenv("TELEGRAM_TOKEN")),
+		AllowedUIDs:    uids,
+		WhisperURL:     whisperURL,
+		WhisperAPIKey:  apiKey,
+		SettingsFile:   settingsFile,
+		TelegramAPIURL: telegramAPIURL,
+	}
 
 	if cfg.TelegramToken == "" {
 		return Config{}, fmt.Errorf("TELEGRAM_TOKEN is required")
@@ -48,7 +73,8 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-// ParseUIDs turns "1, 2,3" into a list of Telegram user IDs.
+// ParseUIDs turns "1, 2,3," into a list of Telegram user IDs. Spaces and
+// empty entries are skipped.
 func ParseUIDs(raw string) ([]int64, error) {
 	var uids []int64
 	for _, part := range strings.Split(raw, ",") {
@@ -63,6 +89,29 @@ func ParseUIDs(raw string) ([]int64, error) {
 		uids = append(uids, uid)
 	}
 	return uids, nil
+}
+
+// defaultSettingsFile keeps the settings out of the working directory, which
+// may be read only.
+func defaultSettingsFile() string {
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "squeak", "user_settings.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".squeak", "user_settings.json")
+	}
+	return "user_settings.json"
+}
+
+func validateURL(name, raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s is not a URL: %w", name, err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("%s must look like http://host:port/v1, got %q", name, raw)
+	}
+	return nil
 }
 
 func envOr(key, fallback string) string {
@@ -92,13 +141,34 @@ func loadDotEnv(path string) {
 			continue
 		}
 		key = strings.TrimSpace(key)
-		value = strings.Trim(strings.TrimSpace(value), `"'`)
 		if key == "" {
 			continue
 		}
 		if _, exists := os.LookupEnv(key); exists {
 			continue
 		}
-		_ = os.Setenv(key, value)
+		_ = os.Setenv(key, parseDotEnvValue(value))
 	}
+}
+
+// parseDotEnvValue keeps a quoted value as it is, and drops a comment that
+// follows a space. A hash inside a value stays.
+func parseDotEnvValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+
+	if quote := raw[0]; quote == '"' || quote == '\'' {
+		if end := strings.IndexByte(raw[1:], quote); end >= 0 {
+			return raw[1 : 1+end]
+		}
+	}
+
+	for _, marker := range []string{" #", "\t#"} {
+		if i := strings.Index(raw, marker); i >= 0 {
+			raw = strings.TrimSpace(raw[:i])
+		}
+	}
+	return raw
 }

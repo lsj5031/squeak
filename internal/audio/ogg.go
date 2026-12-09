@@ -16,10 +16,7 @@ const (
 	flagEOS       = 0x04
 )
 
-var (
-	errOggCorrupt = errors.New("audio: not a valid Ogg stream")
-	errOggNoOpus  = errors.New("audio: not an Ogg Opus stream")
-)
+var errOggCorrupt = errors.New("audio: not a valid Ogg stream")
 
 type oggPage struct {
 	headerType byte
@@ -42,7 +39,8 @@ func splitOgg(data []byte, filename string, opt Options) ([]Chunk, error) {
 	if len(packets) < 2 ||
 		!bytes.HasPrefix(packets[0], []byte("OpusHead")) ||
 		!bytes.HasPrefix(packets[1], []byte("OpusTags")) {
-		return nil, errOggNoOpus
+		// Ogg Vorbis and other codecs are fine whole; the server decodes them.
+		return nil, ErrUnsupported
 	}
 
 	total := int64(0)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -38,14 +39,32 @@ type Client struct {
 }
 
 // New builds a client for baseURL, for example http://localhost:18000/v1.
+// A URL with or without the trailing /v1 works.
 func New(baseURL, apiKey string) *Client {
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Minute,
+		ExpectContinueTimeout: time.Second,
+		MaxIdleConnsPerHost:   4,
+	}
+
 	return &Client{
-		baseURL:  strings.TrimRight(baseURL, "/"),
+		baseURL:  baseURLFor(baseURL),
 		apiKey:   apiKey,
-		http:     &http.Client{Timeout: 300 * time.Second},
+		http:     &http.Client{Timeout: 5 * time.Minute, Transport: transport},
 		attempts: 3,
 		backoff:  time.Second,
 	}
+}
+
+// baseURLFor always returns the .../v1 form of a server URL.
+func baseURLFor(raw string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if strings.HasSuffix(base, "/v1") {
+		return base
+	}
+	return base + "/v1"
 }
 
 // Models lists the model IDs the server offers.
@@ -152,12 +171,16 @@ func (c *Client) transcribeOnce(ctx context.Context, filename string, data []byt
 	}
 
 	var payload struct {
-		Text string `json:"text"`
+		Text *string `json:"text"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return "", &Error{Message: "decode transcription: " + err.Error(), Retryable: true}
 	}
-	return payload.Text, nil
+	if payload.Text == nil {
+		// A 200 without the field is not an empty transcription.
+		return "", &Error{Message: "the response has no text field"}
+	}
+	return *payload.Text, nil
 }
 
 func (c *Client) authorize(req *http.Request) {

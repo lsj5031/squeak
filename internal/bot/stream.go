@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -18,10 +19,17 @@ type stream struct {
 	consumed int
 	lastEdit time.Time
 	now      func() time.Time
+	sleep    func(time.Duration)
 }
 
-func newStream(api *tgbot.Bot, chatID int64, messageID int, now func() time.Time) *stream {
-	return &stream{api: api, chatID: chatID, msgs: []int{messageID}, now: now}
+func newStream(api *tgbot.Bot, chatID int64, messageID int, now func() time.Time, sleep func(time.Duration)) *stream {
+	if now == nil {
+		now = time.Now
+	}
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	return &stream{api: api, chatID: chatID, msgs: []int{messageID}, now: now, sleep: sleep}
 }
 
 // update shows everything transcribed so far.
@@ -82,21 +90,81 @@ func withIndicator(text string) string {
 	return text + " ⏳"
 }
 
+// edit replaces the text of the message. When the edit cannot work, the text
+// goes into one new message and later edits use that message, so text is
+// never lost and no edit loops.
 func (s *stream) edit(ctx context.Context, messageID int, text string) {
+	if s.tryEdit(ctx, messageID, text) {
+		return
+	}
+
+	id, ok := s.send(ctx, text)
+	if !ok {
+		return
+	}
+	if n := len(s.msgs); n > 0 && s.msgs[n-1] == messageID {
+		s.msgs[n-1] = id
+	}
+}
+
+// tryEdit edits once, and once more after a short wait when Telegram asks for
+// it. A "message is not modified" answer counts as success.
+func (s *stream) tryEdit(ctx context.Context, messageID int, text string) bool {
+	err := s.editOnce(ctx, messageID, text)
+	if err == nil {
+		return true
+	}
+
+	var limited *tgbot.TooManyRequestsError
+	if errors.As(err, &limited) {
+		wait := time.Duration(limited.RetryAfter) * time.Second
+		if wait <= 0 {
+			wait = time.Second
+		}
+		if wait <= maxRateLimitWait {
+			sleepContext(ctx, s.sleep, wait)
+			if retryErr := s.editOnce(ctx, messageID, text); retryErr == nil {
+				return true
+			}
+		}
+	}
+
+	slog.Debug("edit transcription message", "error", err)
+	return false
+}
+
+func (s *stream) editOnce(ctx context.Context, messageID int, text string) error {
 	_, err := s.api.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 		ChatID:    s.chatID,
 		MessageID: messageID,
 		Text:      text,
 	})
-	if err != nil && !strings.Contains(err.Error(), "not modified") {
-		slog.Debug("edit transcription message", "error", err)
+	if err != nil && strings.Contains(err.Error(), "not modified") {
+		return nil
+	}
+	return err
+}
+
+// sleepContext waits, but stops early when the job is cancelled.
+func sleepContext(ctx context.Context, sleep func(time.Duration), wait time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		sleep(wait)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
 func (s *stream) send(ctx context.Context, text string) (int, bool) {
 	msg, err := s.api.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: s.chatID, Text: text})
 	if err != nil {
-		slog.Warn("send overflow message", "error", err)
+		slog.Warn("send transcription message", "error", err)
 		return 0, false
 	}
 	return msg.ID, true

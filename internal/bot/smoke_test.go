@@ -30,6 +30,23 @@ type fakeTelegram struct {
 	edited  []string
 	deleted []int
 	audio   []byte
+
+	// editStatus and editFailures make the next edits fail.
+	editStatus     int
+	editFailures   int
+	editRetryAfter int
+}
+
+func (f *fakeTelegram) sentSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.sent...)
+}
+
+func (f *fakeTelegram) editedSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.edited...)
 }
 
 func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -49,8 +66,31 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/editMessageText"):
 		text := formText(r)
 		f.mu.Lock()
-		f.edited = append(f.edited, text)
+		status, retryAfter := 0, 0
+		if f.editFailures > 0 {
+			f.editFailures--
+			status, retryAfter = f.editStatus, f.editRetryAfter
+		}
+		if status == 0 {
+			f.edited = append(f.edited, text)
+		}
 		f.mu.Unlock()
+
+		if status != 0 {
+			body := map[string]any{
+				"ok":          false,
+				"error_code":  status,
+				"description": "edit failed",
+			}
+			if status == http.StatusTooManyRequests {
+				body["description"] = "Too Many Requests: retry later"
+				body["parameters"] = map[string]any{"retry_after": retryAfter}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(body)
+			return
+		}
 		writeResult(w, map[string]any{"message_id": 1, "date": 1, "chat": map[string]any{"id": 42, "type": "private"}, "text": text})
 
 	case strings.HasSuffix(r.URL.Path, "/deleteMessage"):

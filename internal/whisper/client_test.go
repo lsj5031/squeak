@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,6 +56,64 @@ func TestModelsAndTranscribe(t *testing.T) {
 	}
 	if gotAuth != "Bearer secret" {
 		t.Fatalf("authorization = %q", gotAuth)
+	}
+}
+
+func TestBaseURLWithAndWithoutV1(t *testing.T) {
+	cases := map[string]string{
+		"plain host":     "http://localhost:18000",
+		"trailing slash": "http://localhost:18000/",
+		"with v1":        "http://localhost:18000/v1",
+		"with v1 slash":  "http://localhost:18000/v1/",
+	}
+
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			var gotPath string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "m"}}})
+			}))
+			defer server.Close()
+
+			client := New(server.URL+strings.TrimPrefix(raw, "http://localhost:18000"), "")
+			if _, err := client.Models(context.Background()); err != nil {
+				t.Fatalf("models: %v", err)
+			}
+			if gotPath != "/v1/models" {
+				t.Fatalf("path = %q, want /v1/models", gotPath)
+			}
+		})
+	}
+}
+
+func TestTranscriptionWithoutATextFieldIsAnError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": "hello"})
+	}))
+	defer server.Close()
+
+	client := New(server.URL, "")
+	if _, err := client.Transcribe(context.Background(), "a.ogg", []byte("data"), "m", ""); err == nil {
+		t.Fatal("want an error when the response has no text field")
+	}
+}
+
+func TestNoAuthorizationHeaderWithoutAKey(t *testing.T) {
+	var gotAuth string
+	hadAuth := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth, hadAuth = r.Header.Get("Authorization"), r.Header.Values("Authorization") != nil
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{}})
+	}))
+	defer server.Close()
+
+	client := New(server.URL, "")
+	if _, err := client.Models(context.Background()); err != nil {
+		t.Fatalf("models: %v", err)
+	}
+	if hadAuth || gotAuth != "" {
+		t.Fatalf("authorization header = %q, want none", gotAuth)
 	}
 }
 

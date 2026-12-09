@@ -4,6 +4,7 @@ package settings
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -40,7 +41,9 @@ func New(path string) (*Store, error) {
 		return s, nil
 	}
 	if err := json.Unmarshal(data, &s.users); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		// A broken file must not stop the bot.
+		slog.Warn("settings file is not readable JSON, starting empty", "path", path, "error", err)
+		s.users = map[string]Prefs{}
 	}
 	if s.users == nil {
 		s.users = map[string]Prefs{}

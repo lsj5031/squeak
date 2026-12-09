@@ -4,6 +4,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,6 +35,9 @@ const (
 
 	tooBigText           = "That file is too big for the Bot API (20 MB). Use the local Bot API server."
 	unsupportedMediaText = "I can only transcribe audio and video. Send a voice note or a file."
+
+	// A longer wait than this is not worth blocking the queue for.
+	maxRateLimitWait = 10 * time.Second
 )
 
 // popularModels are shown first in /model, in this order.
@@ -83,6 +87,7 @@ type Bot struct {
 	queue     chan *job
 	onJobDone func()
 	now       func() time.Time
+	sleep     func(time.Duration)
 
 	modelsMu sync.Mutex
 	models   []string
@@ -111,6 +116,7 @@ func New(api *tgbot.Bot, client *whisper.Client, store *settings.Store, opt Opti
 		queue:     make(chan *job, opt.QueueSize),
 		onJobDone: opt.OnJobDone,
 		now:       time.Now,
+		sleep:     time.Sleep,
 	}
 }
 
@@ -124,14 +130,29 @@ func (b *Bot) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			slog.Info("queue worker stopped", "waiting", len(b.queue))
 			return
 		case j := <-b.queue:
-			b.process(ctx, j)
+			if err := guard(func() { b.process(ctx, j) }); err != nil {
+				// One broken job must not stop the queue.
+				slog.Error("job stopped with a panic", "error", err, "file", j.filename)
+			}
 			if b.onJobDone != nil {
 				b.onJobDone()
 			}
 		}
 	}
+}
+
+// guard runs fn and turns a panic into an error.
+func guard(fn func()) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("panic: %v", recovered)
+		}
+	}()
+	fn()
+	return nil
 }
 
 // PrefetchModels warms the model cache at startup.
@@ -570,6 +591,10 @@ func (b *Bot) process(ctx context.Context, j *job) {
 
 	data, err := b.download(ctx, j)
 	if err != nil {
+		if ctx.Err() != nil {
+			slog.Info("job cancelled during the download", "file", j.filename)
+			return
+		}
 		slog.Warn("download media", "error", err, "file", j.filename)
 		b.editText(ctx, j.chatID, status.ID, "Could not get the file: "+err.Error(), nil)
 		return
@@ -577,14 +602,24 @@ func (b *Bot) process(ctx context.Context, j *job) {
 
 	chunks, err := audio.Split(data, j.filename, b.chunkOpts)
 	if err != nil {
+		if !errors.Is(err, audio.ErrUnsupported) {
+			// The file claims a format we can cut, and the cut failed.
+			slog.Warn("read media", "error", err, "file", j.filename)
+			b.editText(ctx, j.chatID, status.ID, "Could not read the file: "+err.Error(), nil)
+			return
+		}
 		chunks = []audio.Chunk{{Name: j.filename, Data: data}}
 	}
 
-	s := newStream(b.api, j.chatID, status.ID, b.now)
+	s := newStream(b.api, j.chatID, status.ID, b.now, b.sleep)
 	parts := make([]string, 0, len(chunks))
 	for _, chunk := range chunks {
 		text, err := b.whisper.Transcribe(ctx, chunk.Name, chunk.Data, model, prefs.Language)
 		if err != nil {
+			if ctx.Err() != nil {
+				slog.Info("job cancelled during transcription", "file", j.filename)
+				return
+			}
 			slog.Warn("transcribe", "error", err, "file", j.filename, "video", j.video)
 			b.editText(ctx, j.chatID, status.ID, failureText(j, err), nil)
 			return
@@ -638,6 +673,9 @@ func (b *Bot) download(ctx context.Context, j *job) ([]byte, error) {
 	}
 	if len(data) > maxFileSize {
 		return nil, fmt.Errorf("the file is larger than 20 MB; see the README for the local Bot API server")
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("the download was empty")
 	}
 	return data, nil
 }

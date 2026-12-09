@@ -234,15 +234,11 @@ func (h *harness) waitJob(t *testing.T) {
 }
 
 func (h *harness) sent() []string {
-	h.telegram.mu.Lock()
-	defer h.telegram.mu.Unlock()
-	return append([]string(nil), h.telegram.sent...)
+	return h.telegram.sentSnapshot()
 }
 
 func (h *harness) edited() []string {
-	h.telegram.mu.Lock()
-	defer h.telegram.mu.Unlock()
-	return append([]string(nil), h.telegram.edited...)
+	return h.telegram.editedSnapshot()
 }
 
 func TestUnsupportedMediaGetsOneShortReply(t *testing.T) {

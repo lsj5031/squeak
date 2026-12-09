@@ -7,13 +7,16 @@ One static binary: no Python, no pip, no ffmpeg, no Docker.
 ## Install
 
 Download a binary from the [releases page](https://github.com/lsj5031/squeak/releases)
-for linux, macOS or Windows (amd64 and arm64), unpack it, and run it:
+for linux, macOS or Windows (amd64 and arm64), unpack it, and run it. The
+archive names are `squeak_<version>_<os>_<arch>.tar.gz`, and `.zip` on Windows.
+Each release also has a `sha256sums.txt` you can check the download against.
 
 ```bash
 ./squeak
 ```
 
-Or install with Go 1.24 or newer:
+Or install with Go 1.24 or newer. The pinned toolchain in `go.mod` is
+downloaded for you:
 
 ```bash
 go install github.com/lsj5031/squeak@latest
@@ -28,9 +31,9 @@ working directory, so an existing WhisperSqueak `.env` keeps working:
 |---|---|---|---|
 | `TELEGRAM_TOKEN` | Yes | - | Bot token from [@BotFather](https://t.me/BotFather) |
 | `ALLOWED_UIDS` | Yes | - | Comma-separated Telegram user IDs that may use the bot |
-| `WHISPER_URL` | No | `http://localhost:18000/v1` | Faster Whisper Server base URL |
-| `WHISPER_API_KEY` | No | `dummy` | Bearer token for the Whisper server |
-| `SETTINGS_FILE` | No | `user_settings.json` | Where per-user model and language are saved |
+| `WHISPER_URL` | No | `http://localhost:18000/v1` | Faster Whisper Server base URL. `/v1` is added when the URL lacks it, with or without a trailing slash |
+| `WHISPER_API_KEY` | No | `dummy` | Bearer token for the Whisper server. Set it empty to send no Authorization header |
+| `SETTINGS_FILE` | No | `user_settings.json` in your config folder: `~/.config/squeak/` on Linux, `~/Library/Application Support/squeak/` on macOS, `%AppData%\squeak\` on Windows | Where per-user model and language are saved |
 | `TELEGRAM_API_URL` | No | - | Local Bot API server, for files over 20 MB |
 
 The default model is `zai-org/GLM-ASR-Nano-2512`. The default language is
