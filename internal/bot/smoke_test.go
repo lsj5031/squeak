@@ -17,8 +17,8 @@ import (
 	"github.com/go-telegram/bot/models"
 
 	"github.com/lsj5031/squeak/internal/audio"
+	apiengine "github.com/lsj5031/squeak/internal/engine/api"
 	"github.com/lsj5031/squeak/internal/settings"
-	"github.com/lsj5031/squeak/internal/whisper"
 )
 
 // fakeTelegram is a tiny Bot API server. It records what the bot sends and
@@ -29,6 +29,8 @@ type fakeTelegram struct {
 	sent    []string
 	edited  []string
 	deleted []int
+	// markups holds the reply_markup of every sent message and edit.
+	markups []string
 	audio   []byte
 
 	// editStatus and editFailures make the next edits fail.
@@ -49,6 +51,16 @@ func (f *fakeTelegram) editedSnapshot() []string {
 	return append([]string(nil), f.edited...)
 }
 
+// markupSnapshot is the keyboard of the last message, as raw JSON.
+func (f *fakeTelegram) markupSnapshot() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.markups) == 0 {
+		return ""
+	}
+	return f.markups[len(f.markups)-1]
+}
+
 func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/getMe"):
@@ -60,6 +72,7 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.nextID++
 		id := f.nextID
 		f.sent = append(f.sent, text)
+		f.markups = append(f.markups, formMarkup(r))
 		f.mu.Unlock()
 		writeResult(w, map[string]any{"message_id": id, "date": 1, "chat": map[string]any{"id": 42, "type": "private"}, "text": text})
 
@@ -73,6 +86,7 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if status == 0 {
 			f.edited = append(f.edited, text)
+			f.markups = append(f.markups, formMarkup(r))
 		}
 		f.mu.Unlock()
 
@@ -165,11 +179,23 @@ func (f *fakeWhisper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func formText(r *http.Request) string {
+	parseForm(r)
+	return r.FormValue("text")
+}
+
+func formMarkup(r *http.Request) string {
+	parseForm(r)
+	return r.FormValue("reply_markup")
+}
+
+func parseForm(r *http.Request) {
+	if r.MultipartForm != nil {
+		return
+	}
 	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		return ""
+		return
 	}
-	return r.FormValue("text")
 }
 
 func writeResult(w http.ResponseWriter, result any) {
@@ -204,7 +230,7 @@ func TestVoiceFlowAgainstFakeServers(t *testing.T) {
 	}
 
 	done := make(chan struct{}, 1)
-	b := New(api, whisper.New(whisperServer.URL+"/v1", "dummy"), store, Options{
+	b := New(api, apiengine.New(whisperServer.URL+"/v1", "dummy"), store, Options{
 		AllowedUIDs: []int64{42},
 		Chunk:       audio.Options{Window: time.Second, Overlap: 200 * time.Millisecond},
 		OnJobDone:   func() { done <- struct{}{} },
@@ -282,7 +308,7 @@ func TestStrangersAreIgnored(t *testing.T) {
 	whisperServer := httptest.NewServer(&fakeWhisper{})
 	defer whisperServer.Close()
 
-	b := New(api, whisper.New(whisperServer.URL+"/v1", "dummy"), store, Options{
+	b := New(api, apiengine.New(whisperServer.URL+"/v1", "dummy"), store, Options{
 		AllowedUIDs: []int64{42},
 	})
 

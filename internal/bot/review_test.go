@@ -12,8 +12,8 @@ import (
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	apiengine "github.com/lsj5031/squeak/internal/engine/api"
 	"github.com/lsj5031/squeak/internal/settings"
-	"github.com/lsj5031/squeak/internal/whisper"
 )
 
 func TestGuardTurnsAPanicIntoAnError(t *testing.T) {
@@ -81,7 +81,7 @@ func TestRunStopsWhenTheContextEnds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("settings: %v", err)
 	}
-	b := New(nil, whisper.New("http://127.0.0.1:1/v1", ""), store, Options{AllowedUIDs: []int64{42}})
+	b := New(nil, apiengine.New("http://127.0.0.1:1/v1", ""), store, Options{AllowedUIDs: []int64{42}})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})

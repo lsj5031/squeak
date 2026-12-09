@@ -13,8 +13,9 @@ import (
 	tgbot "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 
+	"github.com/lsj5031/squeak/internal/engine"
+	apiengine "github.com/lsj5031/squeak/internal/engine/api"
 	"github.com/lsj5031/squeak/internal/settings"
-	"github.com/lsj5031/squeak/internal/whisper"
 )
 
 func TestNewJob(t *testing.T) {
@@ -172,6 +173,12 @@ type harness struct {
 
 func newHarness(t *testing.T, opt Options) *harness {
 	t.Helper()
+	return newHarnessWith(t, opt, nil)
+}
+
+// newHarnessWith runs the bot against fake Telegram and a given engine.
+func newHarnessWith(t *testing.T, opt Options, transcribe engine.Engine) *harness {
+	t.Helper()
 
 	fixture, err := os.ReadFile("../audio/testdata/voice.ogg")
 	if err != nil {
@@ -197,7 +204,10 @@ func newHarness(t *testing.T, opt Options) *harness {
 	h.api = api
 
 	opt.OnJobDone = func() { h.done <- struct{}{} }
-	h.bot = New(api, whisper.New(h.whServer.URL+"/v1", "dummy"), store, opt)
+	if transcribe == nil {
+		transcribe = apiengine.New(h.whServer.URL+"/v1", "dummy")
+	}
+	h.bot = New(api, transcribe, store, opt)
 
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	go h.bot.Run(h.ctx)

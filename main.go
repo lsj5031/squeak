@@ -15,8 +15,10 @@ import (
 	"github.com/lsj5031/squeak/internal/audio"
 	"github.com/lsj5031/squeak/internal/bot"
 	"github.com/lsj5031/squeak/internal/config"
+	"github.com/lsj5031/squeak/internal/engine"
+	"github.com/lsj5031/squeak/internal/engine/api"
+	hexengine "github.com/lsj5031/squeak/internal/engine/hex"
 	"github.com/lsj5031/squeak/internal/settings"
-	"github.com/lsj5031/squeak/internal/whisper"
 )
 
 // version is replaced at build time: -ldflags "-X main.version=v0.1.0".
@@ -41,8 +43,15 @@ func run() error {
 		return err
 	}
 
-	client := whisper.New(cfg.WhisperURL, cfg.WhisperAPIKey)
-	handler := bot.New(nil, client, store, bot.Options{
+	var transcribe engine.Engine
+	if cfg.Engine == config.EngineHex {
+		transcribe = hexengine.New(cfg.HexBin)
+	} else {
+		transcribe = api.New(cfg.WhisperURL, cfg.WhisperAPIKey)
+	}
+	slog.Info("transcription engine", "engine", cfg.Engine, "because", cfg.EngineReason)
+
+	handler := bot.New(nil, transcribe, store, bot.Options{
 		AllowedUIDs: cfg.AllowedUIDs,
 		Chunk:       audio.DefaultOptions(),
 	})
@@ -63,6 +72,7 @@ func run() error {
 
 	slog.Info("squeak starting",
 		"version", version,
+		"engine", cfg.Engine,
 		"whisper_url", cfg.WhisperURL,
 		"settings_file", cfg.SettingsFile,
 		"allowed_users", len(cfg.AllowedUIDs),

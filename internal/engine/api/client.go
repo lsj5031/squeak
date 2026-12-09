@@ -1,5 +1,5 @@
-// Package whisper talks to an OpenAI-compatible Whisper server.
-package whisper
+// Package api transcribes through an OpenAI-compatible Whisper server.
+package api
 
 import (
 	"bytes"
@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lsj5031/squeak/internal/engine"
 )
 
 // Error is a failed call. Retryable marks 429, 5xx and network problems.
@@ -58,6 +60,11 @@ func New(baseURL, apiKey string) *Client {
 	}
 }
 
+// Name implements engine.Engine.
+func (c *Client) Name() string {
+	return "api"
+}
+
 // baseURLFor always returns the .../v1 form of a server URL.
 func baseURLFor(raw string) string {
 	base := strings.TrimRight(strings.TrimSpace(raw), "/")
@@ -67,8 +74,30 @@ func baseURLFor(raw string) string {
 	return base + "/v1"
 }
 
-// Models lists the model IDs the server offers.
-func (c *Client) Models(ctx context.Context) ([]string, error) {
+// Models lists the models the server offers. Every one is ready to use.
+func (c *Client) Models(ctx context.Context) ([]engine.Model, error) {
+	ids, err := c.modelIDs(ctx)
+	if err != nil {
+		return nil, failure(err)
+	}
+
+	models := make([]engine.Model, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, engine.Model{ID: id, Installed: true})
+	}
+	return models, nil
+}
+
+// Transcribe sends one file and returns its text.
+func (c *Client) Transcribe(ctx context.Context, req engine.Request) (string, error) {
+	text, err := c.transcribe(ctx, req.Filename, req.Data, req.Model, req.Language)
+	if err != nil {
+		return "", failure(err)
+	}
+	return text, nil
+}
+
+func (c *Client) modelIDs(ctx context.Context) ([]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models", nil)
 	if err != nil {
 		return nil, err
@@ -103,9 +132,9 @@ func (c *Client) Models(ctx context.Context) ([]string, error) {
 	return models, nil
 }
 
-// Transcribe sends one audio file and returns its text.
+// transcribe sends one audio file and returns its text.
 // It retries a few times when the server is busy or down.
-func (c *Client) Transcribe(ctx context.Context, filename string, data []byte, model, language string) (string, error) {
+func (c *Client) transcribe(ctx context.Context, filename string, data []byte, model, language string) (string, error) {
 	var last error
 	for attempt := 1; attempt <= c.attempts; attempt++ {
 		text, err := c.transcribeOnce(ctx, filename, data, model, language)
@@ -178,7 +207,7 @@ func (c *Client) transcribeOnce(ctx context.Context, filename string, data []byt
 	}
 	if payload.Text == nil {
 		// A 200 without the field is not an empty transcription.
-		return "", &Error{Message: "the response has no text field"}
+		return "", &Error{Message: "the response has no text field", Retryable: true}
 	}
 	return *payload.Text, nil
 }
@@ -187,6 +216,15 @@ func (c *Client) authorize(req *http.Request) {
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
+}
+
+// failure turns any error into the message the bot shows.
+func failure(err error) error {
+	var already *engine.Failure
+	if errors.As(err, &already) {
+		return already
+	}
+	return &engine.Failure{Kind: engine.KindFailed, Detail: err.Error()}
 }
 
 func statusError(resp *http.Response) error {

@@ -6,15 +6,26 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+)
+
+// Engine names as they appear in TRANSCRIBE_ENGINE.
+const (
+	EngineAuto = "auto"
+	EngineAPI  = "api"
+	EngineHex  = "hex"
 )
 
 // Config is every setting the bot needs to run.
 type Config struct {
 	TelegramToken  string
 	AllowedUIDs    []int64
+	Engine         string
+	EngineReason   string
+	HexBin         string
 	WhisperURL     string
 	WhisperAPIKey  string
 	SettingsFile   string
@@ -29,6 +40,16 @@ func Load() (Config, error) {
 
 	whisperURL := strings.TrimRight(strings.TrimSpace(envOr("WHISPER_URL", "http://localhost:18000/v1")), "/")
 	if err := validateURL("WHISPER_URL", whisperURL); err != nil {
+		return Config{}, err
+	}
+
+	engineName, hexBin, reason, err := pickEngine(
+		strings.ToLower(strings.TrimSpace(envOr("TRANSCRIBE_ENGINE", EngineAuto))),
+		strings.TrimSpace(os.Getenv("WHISPER_URL")) != "",
+		strings.TrimSpace(os.Getenv("HEX_BIN")),
+		exec.LookPath,
+	)
+	if err != nil {
 		return Config{}, err
 	}
 
@@ -49,6 +70,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+
 	// An empty WHISPER_API_KEY means "send no Authorization header".
 	apiKey := "dummy"
 	if value, ok := os.LookupEnv("WHISPER_API_KEY"); ok {
@@ -58,6 +80,9 @@ func Load() (Config, error) {
 	cfg := Config{
 		TelegramToken:  strings.TrimSpace(os.Getenv("TELEGRAM_TOKEN")),
 		AllowedUIDs:    uids,
+		Engine:         engineName,
+		EngineReason:   reason,
+		HexBin:         hexBin,
 		WhisperURL:     whisperURL,
 		WhisperAPIKey:  apiKey,
 		SettingsFile:   settingsFile,
@@ -71,6 +96,51 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("ALLOWED_UIDS is required (comma-separated user IDs)")
 	}
 	return cfg, nil
+}
+
+// pickEngine decides which engine runs and why. It is separate from Load so
+// the choice can be tested without touching the environment.
+func pickEngine(requested string, whisperSet bool, hexBin string, lookPath func(string) (string, error)) (name, bin, reason string, err error) {
+	findHex := func() (string, bool) {
+		if hexBin != "" {
+			if path, err := lookPath(hexBin); err == nil {
+				return path, true
+			}
+			return "", false
+		}
+		path, err := lookPath("hex")
+		return path, err == nil
+	}
+
+	switch requested {
+	case EngineAPI:
+		return EngineAPI, "", "TRANSCRIBE_ENGINE=api", nil
+
+	case EngineHex:
+		path, ok := findHex()
+		if !ok {
+			if hexBin != "" {
+				return "", "", "", fmt.Errorf("HEX_BIN points at %q, which is not a program", hexBin)
+			}
+			return "", "", "", fmt.Errorf("TRANSCRIBE_ENGINE=hex needs the hex program on PATH, or set HEX_BIN")
+		}
+		return EngineHex, path, "TRANSCRIBE_ENGINE=hex", nil
+
+	case EngineAuto:
+		if whisperSet {
+			return EngineAPI, "", "WHISPER_URL is set", nil
+		}
+		if path, ok := findHex(); ok {
+			if hexBin != "" {
+				return EngineHex, path, "HEX_BIN is set", nil
+			}
+			return EngineHex, path, "the hex program is on PATH", nil
+		}
+		return "", "", "", fmt.Errorf("no transcription engine: set WHISPER_URL for a Whisper server, or install hex (https://github.com/anomalyco/hex) or set HEX_BIN, or set TRANSCRIBE_ENGINE")
+
+	default:
+		return "", "", "", fmt.Errorf("TRANSCRIBE_ENGINE must be auto, api or hex, got %q", requested)
+	}
 }
 
 // ParseUIDs turns "1, 2,3," into a list of Telegram user IDs. Spaces and

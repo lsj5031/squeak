@@ -1,7 +1,8 @@
 # squeak
 
 A Telegram bot that transcribes voice messages, audio files and video files
-with a [Faster Whisper Server](https://github.com/fedirz/faster-whisper-server).
+with a [Faster Whisper Server](https://github.com/fedirz/faster-whisper-server)
+or with [Hex](https://github.com/anomalyco/hex) on the same machine.
 One static binary: no Python, no pip, no ffmpeg, no Docker.
 
 ## Install
@@ -31,8 +32,10 @@ working directory, so an existing WhisperSqueak `.env` keeps working:
 |---|---|---|---|
 | `TELEGRAM_TOKEN` | Yes | - | Bot token from [@BotFather](https://t.me/BotFather) |
 | `ALLOWED_UIDS` | Yes | - | Comma-separated Telegram user IDs that may use the bot |
-| `WHISPER_URL` | No | `http://localhost:18000/v1` | Faster Whisper Server base URL. `/v1` is added when the URL lacks it, with or without a trailing slash |
+| `TRANSCRIBE_ENGINE` | No | `auto` | `auto`, `api` or `hex`. See [Transcription engines](#transcription-engines). Any other value stops the bot |
+| `WHISPER_URL` | No | `http://localhost:18000/v1` | Faster Whisper Server base URL. `/v1` is added when the URL lacks it, with or without a trailing slash. Setting it makes `auto` choose `api` |
 | `WHISPER_API_KEY` | No | `dummy` | Bearer token for the Whisper server. Set it empty to send no Authorization header |
+| `HEX_BIN` | No | `hex` on `PATH` | Path to the Hex CLI, when it is not on `PATH` |
 | `SETTINGS_FILE` | No | `user_settings.json` in your config folder: `~/.config/squeak/` on Linux, `~/Library/Application Support/squeak/` on macOS, `%AppData%\squeak\` on Windows | Where per-user model and language are saved |
 | `TELEGRAM_API_URL` | No | - | Local Bot API server, for files over 20 MB |
 
@@ -40,6 +43,45 @@ The default model is `zai-org/GLM-ASR-Nano-2512`. The default language is
 auto-detect.
 
 To find your Telegram user ID, message [@userinfobot](https://t.me/userinfobot).
+
+## Transcription engines
+
+squeak can transcribe in two ways. The engine is chosen at startup and never
+changes while the bot runs.
+
+- **`api`** sends the audio to a Whisper server over HTTP. This is the old
+  behaviour. It needs `WHISPER_URL`.
+- **`hex`** runs the local [Hex](https://github.com/anomalyco/hex) CLI as a
+  subprocess. It needs the `hex` program, or `HEX_BIN`. Nothing is downloaded
+  and nothing leaves the machine.
+
+`TRANSCRIBE_ENGINE=auto`, the default, picks `api` when `WHISPER_URL` is set,
+otherwise `hex` when a `hex` binary is on `PATH` (or `HEX_BIN` points at one).
+When neither is there, the bot stops at startup and names both options. The
+bot logs one line that says which engine it chose and why.
+
+Install the Hex CLI:
+
+```bash
+# macOS
+brew install --cask anomalyco/tap/hex
+
+# Linux, Windows: get the binary and put hex on PATH
+```
+
+In hex mode, `/model` lists the models installed in Hex, with the one Hex has
+selected marked, and `/language` lists the languages of the chosen model. A
+saved model that is not installed falls back to Hex's selected model, and a
+saved language that the model does not support falls back to auto-detect. Each
+of these is said once, in the reply. To install a model: `hex model install
+<id>`.
+
+In hex mode the model and language go to `hex transcribe <file> --model <id>
+--language <code> --json`, and are left out when nothing is chosen so Hex uses
+its own selected model. Hex splits long files itself and joins the text with
+one space, so squeak passes the whole file once and never chunks it: there is
+no chunk overlap to tune, and the bot sends one "Transcribing…" message and
+edits it once with the full text.
 
 ## Commands
 
@@ -57,6 +99,10 @@ video note works too.
 
 ## How audio is handled
 
+- **In hex mode**, every file is passed to Hex whole, whatever its format. Hex
+  accepts WAV, AIFF, CAF, FLAC, MP3, Ogg (Vorbis and Opus), WebM/Matroska, and
+  MP4/M4A/MOV including a video's soundtrack. It splits long files itself, so
+  the chunking below applies to the `api` engine only.
 - **Voice notes** (Ogg/Opus) and **WAV files** are split into one-minute parts
   with a two-second overlap. Each part is transcribed in turn and the message
   grows as the text arrives. No decoding and no ffmpeg: Ogg pages are copied

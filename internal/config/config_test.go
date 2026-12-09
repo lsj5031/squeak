@@ -71,6 +71,7 @@ func TestLoadKeepsSettingsOutOfTheWorkingDirectory(t *testing.T) {
 	t.Setenv("TELEGRAM_TOKEN", "123:abc")
 	t.Setenv("ALLOWED_UIDS", "1")
 	t.Setenv("SETTINGS_FILE", "")
+	t.Setenv("TRANSCRIBE_ENGINE", "api")
 
 	cfg, err := Load()
 	if err != nil {
@@ -94,6 +95,7 @@ func TestLoadKeepsAnExplicitSettingsFile(t *testing.T) {
 	t.Setenv("TELEGRAM_TOKEN", "123:abc")
 	t.Setenv("ALLOWED_UIDS", "1")
 	t.Setenv("SETTINGS_FILE", "data/users.json")
+	t.Setenv("TRANSCRIBE_ENGINE", "api")
 
 	cfg, err := Load()
 	if err != nil {
@@ -109,6 +111,7 @@ func TestLoadKeepsAnEmptyAPIKeyEmpty(t *testing.T) {
 	t.Setenv("TELEGRAM_TOKEN", "123:abc")
 	t.Setenv("ALLOWED_UIDS", "1")
 	t.Setenv("WHISPER_API_KEY", "")
+	t.Setenv("TRANSCRIBE_ENGINE", "api")
 
 	cfg, err := Load()
 	if err != nil {
@@ -116,6 +119,78 @@ func TestLoadKeepsAnEmptyAPIKeyEmpty(t *testing.T) {
 	}
 	if cfg.WhisperAPIKey != "" {
 		t.Fatalf("api key = %q, want empty so no header is sent", cfg.WhisperAPIKey)
+	}
+}
+
+func TestPickEngine(t *testing.T) {
+	found := func(string) (string, error) { return "/usr/bin/hex", nil }
+	missing := func(string) (string, error) { return "", os.ErrNotExist }
+
+	cases := []struct {
+		name      string
+		requested string
+		whisper   bool
+		hexBin    string
+		lookPath  func(string) (string, error)
+		want      string
+		wantBin   string
+		wantErr   bool
+	}{
+		{"auto with a URL", "auto", true, "", found, "api", "", false},
+		{"auto with hex", "auto", false, "", found, "hex", "/usr/bin/hex", false},
+		{"auto with both", "auto", true, "", found, "api", "", false},
+		{"auto with neither", "auto", false, "", missing, "", "", true},
+		{"api asked for", "api", false, "", missing, "api", "", false},
+		{"hex asked for", "hex", false, "", found, "hex", "/usr/bin/hex", false},
+		{"hex asked for without the program", "hex", false, "", missing, "", "", true},
+		{"unknown value", "deepgram", false, "", found, "", "", true},
+		{"explicit HEX_BIN", "auto", false, "/opt/hex", found, "hex", "/usr/bin/hex", false},
+		{"missing HEX_BIN", "hex", false, "/opt/hex", missing, "", "", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name, bin, reason, err := pickEngine(tc.requested, tc.whisper, tc.hexBin, tc.lookPath)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("got %q, want an error", name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if name != tc.want || bin != tc.wantBin {
+				t.Fatalf("got %q %q, want %q %q", name, bin, tc.want, tc.wantBin)
+			}
+			if reason == "" {
+				t.Fatal("no reason was given for the choice")
+			}
+		})
+	}
+}
+
+func TestPickEngineNamesTheOptionsWhenNothingIsAvailable(t *testing.T) {
+	_, _, _, err := pickEngine("auto", false, "", func(string) (string, error) { return "", os.ErrNotExist })
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	for _, want := range []string{"WHISPER_URL", "hex", "HEX_BIN"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to name %s", err, want)
+		}
+	}
+}
+
+func TestLoadRejectsAnUnknownEngine(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("TELEGRAM_TOKEN", "123:abc")
+	t.Setenv("ALLOWED_UIDS", "1")
+	t.Setenv("TRANSCRIBE_ENGINE", "deepgram")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "TRANSCRIBE_ENGINE") {
+		t.Fatalf("got %v, want a TRANSCRIBE_ENGINE error", err)
 	}
 }
 

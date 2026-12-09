@@ -34,27 +34,7 @@ func newStream(api *tgbot.Bot, chatID int64, messageID int, now func() time.Time
 
 // update shows everything transcribed so far.
 func (s *stream) update(ctx context.Context, full string) {
-	rest := full[s.consumed:]
-
-	for units(rest) > messageLimit {
-		part := firstChunk(rest, messageLimit)
-		if part == "" {
-			return
-		}
-		s.edit(ctx, s.msgs[len(s.msgs)-1], strings.TrimRight(part, " "))
-		s.consumed += len(part)
-		rest = full[s.consumed:]
-
-		preview := firstChunk(rest, messageLimit-2)
-		if preview == "" {
-			return
-		}
-		id, ok := s.send(ctx, strings.TrimRight(preview, " ")+" ⏳")
-		if !ok {
-			return
-		}
-		s.msgs = append(s.msgs, id)
-	}
+	rest := s.rollover(ctx, full)
 
 	if strings.TrimSpace(rest) == "" {
 		return
@@ -66,8 +46,38 @@ func (s *stream) update(ctx context.Context, full string) {
 	s.edit(ctx, s.msgs[len(s.msgs)-1], withIndicator(rest))
 }
 
-// finish shows the last part without the running indicator.
+// rollover fills the current message and adds a new one when the text is too
+// long. It returns the part that still fits in the last message.
+func (s *stream) rollover(ctx context.Context, full string) string {
+	rest := full[s.consumed:]
+
+	for units(rest) > messageLimit {
+		part := firstChunk(rest, messageLimit)
+		if part == "" {
+			return rest
+		}
+		s.edit(ctx, s.msgs[len(s.msgs)-1], strings.TrimRight(part, " "))
+		s.consumed += len(part)
+		rest = full[s.consumed:]
+
+		preview := firstChunk(rest, messageLimit-2)
+		if preview == "" {
+			return rest
+		}
+		id, ok := s.send(ctx, strings.TrimRight(preview, " ")+" ⏳")
+		if !ok {
+			return rest
+		}
+		s.msgs = append(s.msgs, id)
+	}
+
+	return rest
+}
+
+// finish shows the last part without the running indicator. It fills earlier
+// messages first, so one call is enough when nothing streamed.
 func (s *stream) finish(ctx context.Context, full string) {
+	s.rollover(ctx, full)
 	rest := strings.TrimSpace(full[s.consumed:])
 	if rest == "" {
 		if s.consumed == 0 {

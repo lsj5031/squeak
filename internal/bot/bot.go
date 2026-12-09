@@ -19,8 +19,8 @@ import (
 	"github.com/go-telegram/bot/models"
 
 	"github.com/lsj5031/squeak/internal/audio"
+	"github.com/lsj5031/squeak/internal/engine"
 	"github.com/lsj5031/squeak/internal/settings"
-	"github.com/lsj5031/squeak/internal/whisper"
 )
 
 const (
@@ -62,6 +62,14 @@ type Options struct {
 	OnJobDone func()
 }
 
+// choice is what one job asks the engine for.
+type choice struct {
+	model    string
+	display  string
+	language string
+	note     string
+}
+
 // job is one file waiting in the queue.
 type job struct {
 	chatID    int64
@@ -78,7 +86,7 @@ type job struct {
 // Bot answers Telegram updates and runs the queue.
 type Bot struct {
 	api      *tgbot.Bot
-	whisper  *whisper.Client
+	engine   engine.Engine
 	settings *settings.Store
 	http     *http.Client
 	allowed  map[int64]bool
@@ -90,11 +98,11 @@ type Bot struct {
 	sleep     func(time.Duration)
 
 	modelsMu sync.Mutex
-	models   []string
+	models   []engine.Model
 }
 
 // New builds a bot. The Bot API client can be set later with SetAPI.
-func New(api *tgbot.Bot, client *whisper.Client, store *settings.Store, opt Options) *Bot {
+func New(api *tgbot.Bot, transcribe engine.Engine, store *settings.Store, opt Options) *Bot {
 	allowed := make(map[int64]bool, len(opt.AllowedUIDs))
 	for _, uid := range opt.AllowedUIDs {
 		allowed[uid] = true
@@ -108,7 +116,7 @@ func New(api *tgbot.Bot, client *whisper.Client, store *settings.Store, opt Opti
 
 	return &Bot{
 		api:       api,
-		whisper:   client,
+		engine:    transcribe,
 		settings:  store,
 		http:      &http.Client{Timeout: 2 * time.Minute},
 		allowed:   allowed,
@@ -165,7 +173,19 @@ func (b *Bot) PrefetchModels(ctx context.Context) {
 		slog.Warn("could not list models; /model will try again later")
 		return
 	}
-	slog.Info("whisper server models", "count", len(models), "models", models)
+	slog.Info("transcription models", "engine", b.engine.Name(), "count", len(models))
+}
+
+func (b *Bot) isHex() bool {
+	return b.engine.Name() == "hex"
+}
+
+// engineLabel names the engine for /start and /help without config values.
+func (b *Bot) engineLabel() string {
+	if b.isHex() {
+		return "Hex on this machine"
+	}
+	return "a Whisper server"
 }
 
 // HandleUpdate is the handler for every update.
@@ -307,31 +327,38 @@ func (b *Bot) handleCommand(ctx context.Context, msg *models.Message, allowed bo
 	switch commandName(msg.Text) {
 	case "/start":
 		b.sendText(ctx, msg.Chat.ID, 0,
-			"Hi! I'm WhisperSqueak\n\n"+
+			"Hi! I'm Squeak\n\n"+
 				"Send a voice message, an audio file or a video to transcribe.\n\n"+
+				"Engine: "+b.engineLabel()+"\n\n"+
 				"Commands:\n"+
 				"/model - Select transcription model\n"+
 				"/language - Select input language\n"+
 				"/help - Show help", nil)
 
 	case "/help":
-		b.sendText(ctx, msg.Chat.ID, 0,
-			"WhisperSqueak - Voice Transcription Bot\n\n"+
-				"How to use:\n"+
-				"1. Select a model with /model\n"+
-				"2. Select a language with /language, or keep auto-detect\n"+
-				"3. Send a voice message, an audio file or a video\n\n"+
-				"Supported formats: MP3, WAV, OGG, M4A, FLAC, AMR, AIFF, and video MP4, MOV, M4V, WEBM, MKV, AVI, 3GP.\n"+
-				"Long audio is transcribed in one-minute parts, and the text grows as each part finishes.", nil)
+		b.sendText(ctx, msg.Chat.ID, 0, b.helpText(), nil)
 
 	case "/model":
 		b.showModels(ctx, msg)
 
 	case "/language":
-		rows, _ := languageKeyboard(b.settings.Get(msg.From.ID).Language, 0)
-		b.sendText(ctx, msg.Chat.ID, 0, "Choose a language:",
-			&models.InlineKeyboardMarkup{InlineKeyboard: rows})
+		b.showLanguages(ctx, msg)
 	}
+}
+
+func (b *Bot) helpText() string {
+	help := "Squeak - Voice Transcription Bot\n\n" +
+		"Engine: " + b.engineLabel() + "\n\n" +
+		"How to use:\n" +
+		"1. Select a model with /model\n" +
+		"2. Select a language with /language, or keep auto-detect\n" +
+		"3. Send a voice message, an audio file or a video\n\n" +
+		"Supported formats: MP3, WAV, OGG, M4A, FLAC, AMR, AIFF, and video MP4, MOV, M4V, WEBM, MKV, AVI, 3GP.\n"
+
+	if b.isHex() {
+		return help + "Hex splits long files itself, so the text arrives once, at the end."
+	}
+	return help + "Long audio is transcribed in one-minute parts, and the text grows as each part finishes."
 }
 
 func commandName(text string) string {
@@ -351,16 +378,27 @@ func (b *Bot) showModels(ctx context.Context, msg *models.Message) {
 	}
 
 	available := b.availableModels(ctx, true)
-	if len(available) == 0 {
-		b.editText(ctx, msg.Chat.ID, status.ID, "No models available. Check the WHISPER_URL setting.", nil)
+	installed := make([]int, 0, len(available))
+	for idx, model := range available {
+		if model.Installed {
+			installed = append(installed, idx)
+		}
+	}
+
+	if len(installed) == 0 {
+		text := "No models available. Check the WHISPER_URL setting."
+		if b.isHex() {
+			text = "No models are installed in Hex. Run `hex model install <id>` on the machine."
+		}
+		b.editText(ctx, msg.Chat.ID, status.ID, text, nil)
 		return
 	}
 
-	current := b.settings.Get(msg.From.ID).Model
-	rows := make([][]models.InlineKeyboardButton, 0, len(available))
-	for _, idx := range modelOrder(available) {
-		label := modelShort(available[idx])
-		if available[idx] == current {
+	current := b.wantedModel(b.settings.Get(msg.From.ID))
+	rows := make([][]models.InlineKeyboardButton, 0, len(installed))
+	for _, idx := range modelOrder(available, installed) {
+		label := displayModel(available[idx])
+		if available[idx].Selected || available[idx].ID == current {
 			label = "✓ " + label
 		}
 		rows = append(rows, []models.InlineKeyboardButton{{
@@ -370,6 +408,21 @@ func (b *Bot) showModels(ctx context.Context, msg *models.Message) {
 	}
 
 	b.editText(ctx, msg.Chat.ID, status.ID, "Choose a model:",
+		&models.InlineKeyboardMarkup{InlineKeyboard: rows})
+}
+
+func (b *Bot) showLanguages(ctx context.Context, msg *models.Message) {
+	prefs := b.settings.Get(msg.From.ID)
+	langs := b.languages(ctx, b.wantedModel(prefs))
+
+	if b.isHex() && len(langs) == 0 {
+		b.sendText(ctx, msg.Chat.ID, 0,
+			"Could not read the language list from Hex. Check that Hex is running, then try again.", nil)
+		return
+	}
+
+	rows, _ := languageKeyboard(prefs.Language, 0, langs)
+	b.sendText(ctx, msg.Chat.ID, 0, "Choose a language:",
 		&models.InlineKeyboardMarkup{InlineKeyboard: rows})
 }
 
@@ -398,20 +451,22 @@ func (b *Bot) handleCallback(ctx context.Context, q *models.CallbackQuery) {
 		if value < 0 || value >= len(available) {
 			return
 		}
-		model := available[value]
-		if err := b.settings.SetModel(q.From.ID, model); err != nil {
+		chosen := available[value]
+		if err := b.settings.SetModel(q.From.ID, chosen.ID); err != nil {
 			slog.Warn("save model", "error", err)
 		}
 		b.editText(ctx, msg.Chat.ID, msg.ID,
-			fmt.Sprintf("Model set to: %s\n\nSend a voice or audio file to transcribe!", modelShort(model)), nil)
+			fmt.Sprintf("Model set to: %s\n\nSend a voice or audio file to transcribe!", displayModel(chosen)), nil)
 
 	case "l":
+		prefs := b.settings.Get(q.From.ID)
+		langs := b.languages(ctx, b.wantedModel(prefs))
 		code := ""
 		if value >= 0 {
-			if value >= len(Languages) {
+			if value >= len(langs) {
 				return
 			}
-			code = Languages[value].Code
+			code = langs[value].Code
 		}
 		if err := b.settings.SetLanguage(q.From.ID, code); err != nil {
 			slog.Warn("save language", "error", err)
@@ -424,7 +479,8 @@ func (b *Bot) handleCallback(ctx context.Context, q *models.CallbackQuery) {
 			fmt.Sprintf("Language set to: %s\n\nSend a voice or audio file to transcribe!", name), nil)
 
 	case "lg":
-		rows, _ := languageKeyboard(b.settings.Get(q.From.ID).Language, value)
+		prefs := b.settings.Get(q.From.ID)
+		rows, _ := languageKeyboard(prefs.Language, value, b.languages(ctx, b.wantedModel(prefs)))
 		b.editText(ctx, msg.Chat.ID, msg.ID, "Choose a language:",
 			&models.InlineKeyboardMarkup{InlineKeyboard: rows})
 	}
@@ -437,15 +493,15 @@ func callbackMessage(q *models.CallbackQuery) *models.Message {
 	return q.Message.Message
 }
 
-func languageKeyboard(current string, page int) ([][]models.InlineKeyboardButton, int) {
+func languageKeyboard(current string, page int, langs []Language) ([][]models.InlineKeyboardButton, int) {
 	type entry struct {
 		label string
 		data  string
 	}
 
-	entries := make([]entry, 0, len(Languages)+1)
+	entries := make([]entry, 0, len(langs)+1)
 	entries = append(entries, entry{label: "Auto-detect", data: "l:-1"})
-	for i, l := range Languages {
+	for i, l := range langs {
 		entries = append(entries, entry{label: l.Name, data: "l:" + strconv.Itoa(i)})
 	}
 
@@ -472,7 +528,7 @@ func languageKeyboard(current string, page int) ([][]models.InlineKeyboardButton
 		case e.data == "l:-1":
 			chosen = current == ""
 		case current != "":
-			chosen = Languages[start+offset-1].Code == current
+			chosen = start+offset-1 < len(langs) && langs[start+offset-1].Code == current
 		}
 		if chosen {
 			label = "✓ " + label
@@ -505,25 +561,40 @@ func languageKeyboard(current string, page int) ([][]models.InlineKeyboardButton
 	return rows, page
 }
 
-func modelOrder(available []string) []int {
-	taken := make(map[int]bool, len(available))
-	order := make([]int, 0, len(available))
+// modelOrder puts popular models first, then the rest, and only lists the
+// indices in installed.
+func modelOrder(all []engine.Model, installed []int) []int {
+	allowed := make(map[int]bool, len(installed))
+	for _, idx := range installed {
+		allowed[idx] = true
+	}
+
+	taken := make(map[int]bool, len(installed))
+	order := make([]int, 0, len(installed))
 
 	for _, want := range popularModels {
-		for i, model := range available {
-			if model == want && !taken[i] {
+		for i, model := range all {
+			if allowed[i] && model.ID == want && !taken[i] {
 				order = append(order, i)
 				taken[i] = true
 				break
 			}
 		}
 	}
-	for i := range available {
-		if !taken[i] {
-			order = append(order, i)
+	for _, idx := range installed {
+		if !taken[idx] {
+			order = append(order, idx)
 		}
 	}
 	return order
+}
+
+// displayModel is the name a user sees: Hex's name, or the short model id.
+func displayModel(model engine.Model) string {
+	if model.Name != "" {
+		return model.Name
+	}
+	return modelShort(model.ID)
 }
 
 func modelShort(model string) string {
@@ -533,7 +604,7 @@ func modelShort(model string) string {
 	return model
 }
 
-func (b *Bot) availableModels(ctx context.Context, refresh bool) []string {
+func (b *Bot) availableModels(ctx context.Context, refresh bool) []engine.Model {
 	b.modelsMu.Lock()
 	cached := b.models
 	b.modelsMu.Unlock()
@@ -542,9 +613,9 @@ func (b *Bot) availableModels(ctx context.Context, refresh bool) []string {
 		return cached
 	}
 
-	fresh, err := b.whisper.Models(ctx)
+	fresh, err := b.engine.Models(ctx)
 	if err != nil {
-		slog.Warn("list models", "error", err)
+		slog.Warn("list models", "engine", b.engine.Name(), "error", err)
 		return cached
 	}
 	if len(fresh) == 0 {
@@ -557,18 +628,105 @@ func (b *Bot) availableModels(ctx context.Context, refresh bool) []string {
 	return fresh
 }
 
-func (b *Bot) resolveModel(ctx context.Context, want string) string {
-	available := b.availableModels(ctx, false)
-	if len(available) == 0 {
+// wantedModel is the model the user chose. In Hex mode the API default model
+// is not a choice: Hex does not have it.
+func (b *Bot) wantedModel(prefs settings.Prefs) string {
+	if b.isHex() && prefs.Model == settings.DefaultModel {
+		return ""
+	}
+	return prefs.Model
+}
+
+// languages is the list /language shows: every Whisper language for the API
+// engine, the model's own list for Hex.
+func (b *Bot) languages(ctx context.Context, wanted string) []Language {
+	if !b.isHex() {
+		return Languages
+	}
+
+	model := modelInUse(b.availableModels(ctx, false), wanted)
+	langs := make([]Language, 0, len(model.Languages))
+	for _, code := range model.Languages {
+		if code == "" || code == "auto" {
+			continue
+		}
+		langs = append(langs, Language{Code: code, Name: LanguageName(code)})
+	}
+	return langs
+}
+
+// modelInUse is the installed model the bot will ask for: the wanted one, or
+// Hex's selected model.
+func modelInUse(models []engine.Model, wanted string) engine.Model {
+	for _, model := range models {
+		if model.ID == wanted && model.Installed {
+			return model
+		}
+	}
+	for _, model := range models {
+		if model.Selected {
+			return model
+		}
+	}
+	return engine.Model{}
+}
+
+func (b *Bot) resolveModel(models []engine.Model, want string) string {
+	if len(models) == 0 {
 		return want
 	}
-	for _, model := range available {
-		if model == want {
+	for _, model := range models {
+		if model.ID == want {
 			return want
 		}
 	}
-	slog.Warn("model is not on the server, using the first one", "wanted", want, "using", available[0])
-	return available[0]
+	slog.Warn("model is not on the server, using the first one", "wanted", want, "using", models[0].ID)
+	return models[0].ID
+}
+
+// choice is what one job asks the engine for.
+func (b *Bot) choice(ctx context.Context, prefs settings.Prefs) choice {
+	models := b.availableModels(ctx, false)
+	wanted := b.wantedModel(prefs)
+
+	if !b.isHex() {
+		model := b.resolveModel(models, wanted)
+		return choice{model: model, display: modelShort(model), language: prefs.Language}
+	}
+
+	if len(models) == 0 {
+		// Hex can still transcribe while it is closed.
+		return choice{model: wanted, display: modelShort(wanted), language: prefs.Language}
+	}
+
+	inUse := modelInUse(models, wanted)
+	result := choice{display: displayModel(inUse), language: prefs.Language}
+
+	switch {
+	case wanted == "":
+		// Let Hex use its own selected model.
+	case inUse.ID == wanted:
+		result.model = wanted
+	default:
+		result.note = fmt.Sprintf("Model %s is not installed; using %s.", modelShort(wanted), displayModel(inUse))
+	}
+
+	if result.language != "" && !supportsLanguage(inUse, result.language) {
+		result.language = ""
+	}
+	return result
+}
+
+func supportsLanguage(model engine.Model, code string) bool {
+	if code == "" {
+		return true
+	}
+	for _, lang := range model.Languages {
+		if lang == code {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bot) process(ctx context.Context, j *job) {
@@ -580,10 +738,9 @@ func (b *Bot) process(ctx context.Context, j *job) {
 	}
 
 	prefs := b.settings.Get(j.userID)
-	model := b.resolveModel(ctx, prefs.Model)
+	picked := b.choice(ctx, prefs)
 
-	status, err := b.sendText(ctx, j.chatID, j.messageID,
-		fmt.Sprintf("Processing: %s\nModel: %s", j.filename, modelShort(model)), nil)
+	status, err := b.sendText(ctx, j.chatID, j.messageID, b.statusText(j, picked), nil)
 	if err != nil {
 		slog.Warn("send status message", "error", err)
 		return
@@ -600,34 +757,46 @@ func (b *Bot) process(ctx context.Context, j *job) {
 		return
 	}
 
-	chunks, err := audio.Split(data, j.filename, b.chunkOpts)
-	if err != nil {
-		if !errors.Is(err, audio.ErrUnsupported) {
-			// The file claims a format we can cut, and the cut failed.
-			slog.Warn("read media", "error", err, "file", j.filename)
-			b.editText(ctx, j.chatID, status.ID, "Could not read the file: "+err.Error(), nil)
-			return
+	chunks := []audio.Chunk{{Name: j.filename, Data: data}}
+	if !b.isHex() {
+		// Hex splits the file itself, so only the API engine needs chunks.
+		cut, err := audio.Split(data, j.filename, b.chunkOpts)
+		if err != nil {
+			if !errors.Is(err, audio.ErrUnsupported) {
+				// The file claims a format we can cut, and the cut failed.
+				slog.Warn("read media", "error", err, "file", j.filename)
+				b.editText(ctx, j.chatID, status.ID, "Could not read the file: "+err.Error(), nil)
+				return
+			}
+		} else {
+			chunks = cut
 		}
-		chunks = []audio.Chunk{{Name: j.filename, Data: data}}
 	}
 
 	s := newStream(b.api, j.chatID, status.ID, b.now, b.sleep)
 	parts := make([]string, 0, len(chunks))
 	for _, chunk := range chunks {
-		text, err := b.whisper.Transcribe(ctx, chunk.Name, chunk.Data, model, prefs.Language)
+		text, err := b.engine.Transcribe(ctx, engine.Request{
+			Filename: chunk.Name,
+			Data:     chunk.Data,
+			Model:    picked.model,
+			Language: picked.language,
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				slog.Info("job cancelled during transcription", "file", j.filename)
 				return
 			}
-			slog.Warn("transcribe", "error", err, "file", j.filename, "video", j.video)
-			b.editText(ctx, j.chatID, status.ID, failureText(j, err), nil)
+			slog.Warn("transcribe", "engine", b.engine.Name(), "error", err, "file", j.filename, "video", j.video)
+			b.editText(ctx, j.chatID, status.ID, failureText(b.engine, j, err), nil)
 			return
 		}
 		if trimmed := strings.TrimSpace(text); trimmed != "" {
 			parts = append(parts, trimmed)
 		}
-		s.update(ctx, strings.Join(parts, " "))
+		if !b.isHex() {
+			s.update(ctx, strings.Join(parts, " "))
+		}
 	}
 
 	full := strings.Join(parts, " ")
@@ -636,11 +805,31 @@ func (b *Bot) process(ctx context.Context, j *job) {
 		"chunks", len(chunks), "chars", len(full), "took", time.Since(started).Round(time.Millisecond))
 }
 
-func failureText(j *job, err error) string {
-	if j.video {
-		return "The Whisper server could not read this video file.\n" + err.Error()
+func (b *Bot) statusText(j *job, picked choice) string {
+	text := fmt.Sprintf("Processing: %s\nModel: %s", j.filename, picked.display)
+	if b.isHex() {
+		// Hex has nothing to stream, so the message only says it is working.
+		text = "Transcribing…"
 	}
-	return "Transcription failed: " + err.Error()
+	if picked.note != "" {
+		text += "\n" + picked.note
+	}
+	return text
+}
+
+// failureText picks the words the user sees. A raw Go error never gets here.
+func failureText(eng engine.Engine, j *job, err error) string {
+	var failure *engine.Failure
+	if !errors.As(err, &failure) {
+		return "Transcription failed."
+	}
+	if j.video && eng.Name() == "api" && failure.Kind == engine.KindFailed {
+		if failure.Detail != "" {
+			return "The Whisper server could not read this video file.\n" + failure.Detail
+		}
+		return "The Whisper server could not read this video file."
+	}
+	return failure.Message()
 }
 
 func (b *Bot) download(ctx context.Context, j *job) ([]byte, error) {
