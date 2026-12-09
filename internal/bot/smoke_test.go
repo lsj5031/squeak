@@ -1,0 +1,247 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	tgbot "github.com/go-telegram/bot"
+	"github.com/go-telegram/bot/models"
+
+	"github.com/lsj5031/squeak/internal/audio"
+	"github.com/lsj5031/squeak/internal/settings"
+	"github.com/lsj5031/squeak/internal/whisper"
+)
+
+// fakeTelegram is a tiny Bot API server. It records what the bot sends and
+// serves the fixture audio for downloads.
+type fakeTelegram struct {
+	mu      sync.Mutex
+	nextID  int
+	sent    []string
+	edited  []string
+	deleted []int
+	audio   []byte
+}
+
+func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/getMe"):
+		writeResult(w, map[string]any{"id": 1, "is_bot": true, "first_name": "squeak", "username": "squeak_bot"})
+
+	case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+		text := formText(r)
+		f.mu.Lock()
+		f.nextID++
+		id := f.nextID
+		f.sent = append(f.sent, text)
+		f.mu.Unlock()
+		writeResult(w, map[string]any{"message_id": id, "date": 1, "chat": map[string]any{"id": 42, "type": "private"}, "text": text})
+
+	case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+		text := formText(r)
+		f.mu.Lock()
+		f.edited = append(f.edited, text)
+		f.mu.Unlock()
+		writeResult(w, map[string]any{"message_id": 1, "date": 1, "chat": map[string]any{"id": 42, "type": "private"}, "text": text})
+
+	case strings.HasSuffix(r.URL.Path, "/deleteMessage"):
+		f.mu.Lock()
+		f.deleted = append(f.deleted, 1)
+		f.mu.Unlock()
+		writeResult(w, true)
+
+	case strings.HasSuffix(r.URL.Path, "/getFile"):
+		f.mu.Lock()
+		size := len(f.audio)
+		f.mu.Unlock()
+		writeResult(w, map[string]any{
+			"file_id":        "voice-1",
+			"file_unique_id": "unique-1",
+			"file_size":      size,
+			"file_path":      "voice/voice.ogg",
+		})
+
+	case strings.HasSuffix(r.URL.Path, ".ogg"):
+		f.mu.Lock()
+		data := f.audio
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "audio/ogg")
+		_, _ = w.Write(data)
+
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// fakeWhisper answers like a Faster Whisper Server.
+type fakeWhisper struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (f *fakeWhisper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/models"):
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"id": settings.DefaultModel}},
+		})
+	case strings.HasSuffix(r.URL.Path, "/audio/transcriptions"):
+		f.mu.Lock()
+		f.calls++
+		n := f.calls
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": fmt.Sprintf("part %d", n)})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func formText(r *http.Request) string {
+	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		return ""
+	}
+	return r.FormValue("text")
+}
+
+func writeResult(w http.ResponseWriter, result any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
+}
+
+// TestVoiceFlowAgainstFakeServers runs the whole path: Telegram update, file
+// download, Ogg chunking, Whisper calls, growing message.
+func TestVoiceFlowAgainstFakeServers(t *testing.T) {
+	fixture, err := os.ReadFile("../audio/testdata/voice.ogg")
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+
+	telegram := &fakeTelegram{audio: fixture}
+	telegramServer := httptest.NewServer(telegram)
+	defer telegramServer.Close()
+
+	transcriber := &fakeWhisper{}
+	whisperServer := httptest.NewServer(transcriber)
+	defer whisperServer.Close()
+
+	store, err := settings.New(filepath.Join(t.TempDir(), "user_settings.json"))
+	if err != nil {
+		t.Fatalf("settings: %v", err)
+	}
+
+	api, err := tgbot.New("123:TEST", tgbot.WithServerURL(telegramServer.URL))
+	if err != nil {
+		t.Fatalf("telegram client: %v", err)
+	}
+
+	done := make(chan struct{}, 1)
+	b := New(api, whisper.New(whisperServer.URL+"/v1", "dummy"), store, Options{
+		AllowedUIDs: []int64{42},
+		Chunk:       audio.Options{Window: time.Second, Overlap: 200 * time.Millisecond},
+		OnJobDone:   func() { done <- struct{}{} },
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go b.Run(ctx)
+
+	b.HandleUpdate(ctx, api, &models.Update{
+		Message: &models.Message{
+			ID:    7,
+			From:  &models.User{ID: 42},
+			Chat:  models.Chat{ID: 42, Type: "private"},
+			Voice: &models.Voice{FileID: "voice-1", Duration: 3, FileSize: int64(len(fixture)), MimeType: "audio/ogg"},
+		},
+	})
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("the job did not finish")
+	}
+
+	transcriber.mu.Lock()
+	calls := transcriber.calls
+	transcriber.mu.Unlock()
+
+	if calls < 3 {
+		t.Fatalf("%d transcription calls, want at least 3 chunks", calls)
+	}
+
+	telegram.mu.Lock()
+	defer telegram.mu.Unlock()
+
+	if len(telegram.sent) == 0 {
+		t.Fatal("no status message was sent")
+	}
+	if !strings.HasPrefix(telegram.sent[0], "Processing: ") {
+		t.Fatalf("status message = %q", telegram.sent[0])
+	}
+
+	want := make([]string, calls)
+	for i := range want {
+		want[i] = fmt.Sprintf("part %d", i+1)
+	}
+	expected := strings.Join(want, " ")
+
+	last := telegram.edited[len(telegram.edited)-1]
+	if last != expected {
+		t.Fatalf("final text = %q, want %q", last, expected)
+	}
+	if strings.Contains(last, "⏳") {
+		t.Fatalf("final text still shows the running indicator: %q", last)
+	}
+	if len(telegram.edited) < 2 {
+		t.Fatalf("only %d edits, the text never grew", len(telegram.edited))
+	}
+}
+
+func TestStrangersAreIgnored(t *testing.T) {
+	telegram := &fakeTelegram{audio: []byte("x")}
+	telegramServer := httptest.NewServer(telegram)
+	defer telegramServer.Close()
+
+	store, err := settings.New(filepath.Join(t.TempDir(), "user_settings.json"))
+	if err != nil {
+		t.Fatalf("settings: %v", err)
+	}
+	api, err := tgbot.New("123:TEST", tgbot.WithServerURL(telegramServer.URL))
+	if err != nil {
+		t.Fatalf("telegram client: %v", err)
+	}
+
+	whisperServer := httptest.NewServer(&fakeWhisper{})
+	defer whisperServer.Close()
+
+	b := New(api, whisper.New(whisperServer.URL+"/v1", "dummy"), store, Options{
+		AllowedUIDs: []int64{42},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	b.HandleUpdate(ctx, api, &models.Update{
+		Message: &models.Message{
+			ID:    8,
+			From:  &models.User{ID: 999},
+			Chat:  models.Chat{ID: 999, Type: "private"},
+			Voice: &models.Voice{FileID: "voice-2", Duration: 3},
+		},
+	})
+
+	telegram.mu.Lock()
+	defer telegram.mu.Unlock()
+	if len(telegram.sent) != 0 {
+		t.Fatalf("the bot answered a stranger: %v", telegram.sent)
+	}
+}

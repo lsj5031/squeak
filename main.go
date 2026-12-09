@@ -1,0 +1,78 @@
+// Command squeak is a Telegram bot that transcribes voice messages and audio
+// files with a Faster Whisper Server.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	tgbot "github.com/go-telegram/bot"
+
+	"github.com/lsj5031/squeak/internal/audio"
+	"github.com/lsj5031/squeak/internal/bot"
+	"github.com/lsj5031/squeak/internal/config"
+	"github.com/lsj5031/squeak/internal/settings"
+	"github.com/lsj5031/squeak/internal/whisper"
+)
+
+// version is replaced at build time: -ldflags "-X main.version=v0.1.0".
+var version = "0.1.0"
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
+	if err := run(); err != nil {
+		slog.Error("squeak stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	store, err := settings.New(cfg.SettingsFile)
+	if err != nil {
+		return err
+	}
+
+	client := whisper.New(cfg.WhisperURL, cfg.WhisperAPIKey)
+	handler := bot.New(nil, client, store, bot.Options{
+		AllowedUIDs: cfg.AllowedUIDs,
+		Chunk:       audio.DefaultOptions(),
+	})
+
+	options := []tgbot.Option{tgbot.WithDefaultHandler(handler.HandleUpdate)}
+	if cfg.TelegramAPIURL != "" {
+		options = append(options, tgbot.WithServerURL(cfg.TelegramAPIURL))
+	}
+
+	api, err := tgbot.New(cfg.TelegramToken, options...)
+	if err != nil {
+		return fmt.Errorf("telegram: %w", err)
+	}
+	handler.SetAPI(api)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	slog.Info("squeak starting",
+		"version", version,
+		"whisper_url", cfg.WhisperURL,
+		"settings_file", cfg.SettingsFile,
+		"allowed_users", len(cfg.AllowedUIDs),
+		"telegram_api", cfg.TelegramAPIURL,
+	)
+
+	go handler.Run(ctx)
+	handler.PrefetchModels(ctx)
+
+	api.Start(ctx)
+	slog.Info("squeak stopped")
+	return nil
+}

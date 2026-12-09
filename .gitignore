@@ -1,0 +1,5 @@
+.env
+/squeak
+/squeak.exe
+user_settings.json
+/dist/

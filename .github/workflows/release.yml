@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/create-gh-release-action@v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          generate_release_notes: true
+
+  upload-assets:
+    needs: create-release
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o squeak .
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="squeak_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
+          if [ "${GOOS}" = "windows" ]; then
+            mv squeak squeak.exe
+            zip -q "${name}.zip" squeak.exe
+          else
+            tar -czf "${name}.tar.gz" squeak
+          fi
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          name="squeak_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
+          if [ "${GOOS}" = "windows" ]; then
+            gh release upload "${GITHUB_REF_NAME}" "${name}.zip" --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release upload "${GITHUB_REF_NAME}" "${name}.tar.gz" --repo "${GITHUB_REPOSITORY}"
+          fi
+
+  checksums:
+    needs: upload-assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write sha256sums.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir dist && cd dist
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern "*.tar.gz" --pattern "*.zip"
+          sha256sum * > sha256sums.txt
+          gh release upload "${GITHUB_REF_NAME}" sha256sums.txt --repo "${GITHUB_REPOSITORY}" --clobber

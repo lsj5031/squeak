@@ -1,0 +1,100 @@
+# squeak
+
+A Telegram bot that transcribes voice messages and audio files with a
+[Faster Whisper Server](https://github.com/fedirz/faster-whisper-server).
+One static binary: no Python, no pip, no ffmpeg, no Docker.
+
+## Install
+
+Download a binary from the [releases page](https://github.com/lsj5031/squeak/releases)
+for linux, macOS or Windows (amd64 and arm64), unpack it, and run it:
+
+```bash
+./squeak
+```
+
+Or install with Go 1.24 or newer:
+
+```bash
+go install github.com/lsj5031/squeak@latest
+```
+
+## Configure
+
+squeak reads these environment variables, and also a `.env` file in the
+working directory, so an existing WhisperSqueak `.env` keeps working:
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `TELEGRAM_TOKEN` | Yes | - | Bot token from [@BotFather](https://t.me/BotFather) |
+| `ALLOWED_UIDS` | Yes | - | Comma-separated Telegram user IDs that may use the bot |
+| `WHISPER_URL` | No | `http://localhost:18000/v1` | Faster Whisper Server base URL |
+| `WHISPER_API_KEY` | No | `dummy` | Bearer token for the Whisper server |
+| `SETTINGS_FILE` | No | `user_settings.json` | Where per-user model and language are saved |
+| `TELEGRAM_API_URL` | No | - | Local Bot API server, for files over 20 MB |
+
+The default model is `zai-org/GLM-ASR-Nano-2512`. The default language is
+auto-detect.
+
+To find your Telegram user ID, message [@userinfobot](https://t.me/userinfobot).
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `/start` | Welcome message |
+| `/model` | Pick the transcription model from what the server offers |
+| `/language` | Pick the input language, or keep auto-detect |
+| `/help` | Usage notes |
+
+Send a voice message or an audio file and the bot replies with the text.
+
+## How audio is handled
+
+- **Voice notes** (Ogg/Opus) and **WAV files** are split into one-minute parts
+  with a two-second overlap. Each part is transcribed in turn and the message
+  grows as the text arrives. No decoding and no ffmpeg: Ogg pages are copied
+  into separate streams, WAV data is sliced.
+- **MP3, M4A, FLAC and other formats** are sent to the server whole. The server
+  decodes them. The trade-off: the text does not grow part by part, and a very
+  long file can hit the request timeout.
+- Files are queued. One file is transcribed at a time.
+
+## The 20 MB limit
+
+The Telegram Bot API will not hand a bot a file larger than 20 MB. Voice notes
+of about 1.5 hours reach that, and MP3 files reach it much sooner.
+
+For bigger files, run a local Bot API server (it raises the limit to 2 GB) and
+point squeak at it:
+
+```bash
+TELEGRAM_API_URL=http://localhost:8081 ./squeak
+```
+
+You need `api_id` and `api_hash` from https://my.telegram.org to start that
+server. See the [Bot API server guide](https://github.com/tdlib/telegram-bot-api).
+
+## Build and test
+
+```bash
+go build ./...
+go test ./...
+go vet ./...
+```
+
+The test suite includes a smoke test that runs the whole flow against a fake
+Telegram API and a fake Whisper server, so no token and no GPU are needed.
+
+## Docker (optional)
+
+Docker is not needed for normal use. If you prefer it:
+
+```bash
+docker build -t squeak .
+docker run --rm --env-file .env -v "$PWD:/data" -e SETTINGS_FILE=/data/user_settings.json squeak
+```
+
+## License
+
+MIT
