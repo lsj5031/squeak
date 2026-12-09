@@ -31,6 +31,9 @@ const (
 	languagePageSize = 30
 	// The Bot API does not hand out bigger files.
 	maxFileSize = 20 << 20
+
+	tooBigText           = "That file is too big for the Bot API (20 MB). Use the local Bot API server."
+	unsupportedMediaText = "I can only transcribe audio and video. Send a voice note or a file."
 )
 
 // popularModels are shown first in /model, in this order.
@@ -55,7 +58,7 @@ type Options struct {
 	OnJobDone func()
 }
 
-// job is one audio file waiting in the queue.
+// job is one file waiting in the queue.
 type job struct {
 	chatID    int64
 	messageID int
@@ -64,6 +67,8 @@ type job struct {
 	filename  string
 	mime      string
 	fileSize  int64
+	// video marks files that are not audio, so failures speak of video.
+	video bool
 }
 
 // Bot answers Telegram updates and runs the queue.
@@ -165,6 +170,10 @@ func (b *Bot) HandleUpdate(ctx context.Context, _ *tgbot.Bot, update *models.Upd
 	}
 	if j := newJob(msg); j != nil {
 		b.enqueue(ctx, j)
+		return
+	}
+	if hasUnusableMedia(msg) {
+		b.sendText(ctx, msg.Chat.ID, 0, unsupportedMediaText, nil)
 	}
 }
 
@@ -189,6 +198,21 @@ func newJob(msg *models.Message) *job {
 		}
 		j.mime = msg.Audio.MimeType
 		j.fileSize = msg.Audio.FileSize
+	case msg.Video != nil:
+		j.fileID = msg.Video.FileID
+		j.filename = msg.Video.FileName
+		if j.filename == "" {
+			j.filename = msg.Video.FileID + ".mp4"
+		}
+		j.mime = msg.Video.MimeType
+		j.fileSize = msg.Video.FileSize
+		j.video = true
+	case msg.VideoNote != nil:
+		j.fileID = msg.VideoNote.FileID
+		j.filename = msg.VideoNote.FileID + ".mp4"
+		j.mime = "video/mp4"
+		j.fileSize = int64(msg.VideoNote.FileSize)
+		j.video = true
 	case msg.Document != nil && isAudioDocument(msg.Document):
 		j.fileID = msg.Document.FileID
 		j.filename = msg.Document.FileName
@@ -197,6 +221,7 @@ func newJob(msg *models.Message) *job {
 		}
 		j.mime = msg.Document.MimeType
 		j.fileSize = msg.Document.FileSize
+		j.video = isVideoFile(j.mime, j.filename)
 	default:
 		return nil
 	}
@@ -204,16 +229,43 @@ func newJob(msg *models.Message) *job {
 	return j
 }
 
+// isAudioDocument reports whether a document is audio or video we can send
+// to the server.
 func isAudioDocument(doc *models.Document) bool {
 	mime := doc.MimeType
-	if strings.HasPrefix(mime, "audio/") || mime == "video/mp4" || mime == "application/octet-stream" {
+	if strings.HasPrefix(mime, "audio/") || strings.HasPrefix(mime, "video/") || mime == "application/octet-stream" {
 		return true
 	}
 	switch strings.ToLower(filepath.Ext(doc.FileName)) {
-	case ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".wma", ".opus":
+	case ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".wma", ".opus", ".amr", ".aiff", ".aif",
+		".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp":
 		return true
 	}
 	return false
+}
+
+func isVideoFile(mime, name string) bool {
+	if strings.HasPrefix(mime, "video/") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp":
+		return true
+	}
+	return false
+}
+
+// hasUnusableMedia reports whether a message carries media the bot cannot
+// transcribe, so the sender gets one short reply.
+func hasUnusableMedia(msg *models.Message) bool {
+	return len(msg.Photo) > 0 ||
+		msg.Sticker != nil ||
+		msg.Animation != nil ||
+		msg.Document != nil ||
+		msg.Video != nil ||
+		msg.VideoNote != nil ||
+		msg.Voice != nil ||
+		msg.Audio != nil
 }
 
 func (b *Bot) enqueue(ctx context.Context, j *job) {
@@ -235,7 +287,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *models.Message, allowed bo
 	case "/start":
 		b.sendText(ctx, msg.Chat.ID, 0,
 			"Hi! I'm WhisperSqueak\n\n"+
-				"Send a voice message or audio file to transcribe.\n\n"+
+				"Send a voice message, an audio file or a video to transcribe.\n\n"+
 				"Commands:\n"+
 				"/model - Select transcription model\n"+
 				"/language - Select input language\n"+
@@ -247,8 +299,8 @@ func (b *Bot) handleCommand(ctx context.Context, msg *models.Message, allowed bo
 				"How to use:\n"+
 				"1. Select a model with /model\n"+
 				"2. Select a language with /language, or keep auto-detect\n"+
-				"3. Send a voice message or audio file\n\n"+
-				"Supported formats: MP3, WAV, OGG, M4A, FLAC and more.\n"+
+				"3. Send a voice message, an audio file or a video\n\n"+
+				"Supported formats: MP3, WAV, OGG, M4A, FLAC, AMR, AIFF, and video MP4, MOV, M4V, WEBM, MKV, AVI, 3GP.\n"+
 				"Long audio is transcribed in one-minute parts, and the text grows as each part finishes.", nil)
 
 	case "/model":
@@ -500,6 +552,12 @@ func (b *Bot) resolveModel(ctx context.Context, want string) string {
 
 func (b *Bot) process(ctx context.Context, j *job) {
 	started := time.Now()
+
+	if j.fileSize > maxFileSize {
+		b.sendText(ctx, j.chatID, j.messageID, tooBigText, nil)
+		return
+	}
+
 	prefs := b.settings.Get(j.userID)
 	model := b.resolveModel(ctx, prefs.Model)
 
@@ -512,8 +570,8 @@ func (b *Bot) process(ctx context.Context, j *job) {
 
 	data, err := b.download(ctx, j)
 	if err != nil {
-		slog.Warn("download audio", "error", err, "file", j.filename)
-		b.editText(ctx, j.chatID, status.ID, "Could not get the audio file: "+err.Error(), nil)
+		slog.Warn("download media", "error", err, "file", j.filename)
+		b.editText(ctx, j.chatID, status.ID, "Could not get the file: "+err.Error(), nil)
 		return
 	}
 
@@ -527,8 +585,8 @@ func (b *Bot) process(ctx context.Context, j *job) {
 	for _, chunk := range chunks {
 		text, err := b.whisper.Transcribe(ctx, chunk.Name, chunk.Data, model, prefs.Language)
 		if err != nil {
-			slog.Warn("transcribe", "error", err, "file", j.filename)
-			b.editText(ctx, j.chatID, status.ID, "Transcription failed: "+err.Error(), nil)
+			slog.Warn("transcribe", "error", err, "file", j.filename, "video", j.video)
+			b.editText(ctx, j.chatID, status.ID, failureText(j, err), nil)
 			return
 		}
 		if trimmed := strings.TrimSpace(text); trimmed != "" {
@@ -541,6 +599,13 @@ func (b *Bot) process(ctx context.Context, j *job) {
 	s.finish(ctx, full)
 	slog.Info("transcribed", "user", j.userID, "file", j.filename,
 		"chunks", len(chunks), "chars", len(full), "took", time.Since(started).Round(time.Millisecond))
+}
+
+func failureText(j *job, err error) string {
+	if j.video {
+		return "The Whisper server could not read this video file.\n" + err.Error()
+	}
+	return "Transcription failed: " + err.Error()
 }
 
 func (b *Bot) download(ctx context.Context, j *job) ([]byte, error) {

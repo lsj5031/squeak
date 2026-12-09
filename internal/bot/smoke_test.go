@@ -86,6 +86,20 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type fakeWhisper struct {
 	mu    sync.Mutex
 	calls int
+	// status, when set, makes every transcription fail with that code.
+	status int
+}
+
+func (f *fakeWhisper) setStatus(code int) {
+	f.mu.Lock()
+	f.status = code
+	f.mu.Unlock()
+}
+
+func (f *fakeWhisper) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
 }
 
 func (f *fakeWhisper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +112,12 @@ func (f *fakeWhisper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.calls++
 		n := f.calls
+		status := f.status
 		f.mu.Unlock()
+		if status != 0 {
+			http.Error(w, "cannot decode this file", status)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"text": fmt.Sprintf("part %d", n)})
 	default:
 		http.NotFound(w, r)

@@ -1,7 +1,7 @@
 # squeak
 
-A Telegram bot that transcribes voice messages and audio files with a
-[Faster Whisper Server](https://github.com/fedirz/faster-whisper-server).
+A Telegram bot that transcribes voice messages, audio files and video files
+with a [Faster Whisper Server](https://github.com/fedirz/faster-whisper-server).
 One static binary: no Python, no pip, no ffmpeg, no Docker.
 
 ## Install
@@ -47,7 +47,10 @@ To find your Telegram user ID, message [@userinfobot](https://t.me/userinfobot).
 | `/language` | Pick the input language, or keep auto-detect |
 | `/help` | Usage notes |
 
-Send a voice message or an audio file and the bot replies with the text.
+Send a voice message, an audio file or a video and the bot replies with the
+text. Supported audio formats: OGG, MP3, WAV, M4A, FLAC, AAC, WMA, OPUS, AMR,
+AIFF. Supported video formats: MP4, MOV, M4V, WEBM, MKV, AVI, 3GP. A round
+video note works too.
 
 ## How audio is handled
 
@@ -58,6 +61,12 @@ Send a voice message or an audio file and the bot replies with the text.
 - **MP3, M4A, FLAC and other formats** are sent to the server whole. The server
   decodes them. The trade-off: the text does not grow part by part, and a very
   long file can hit the request timeout.
+- **Video files**, including round video notes, are also sent to the server
+  whole. The bot does not pull the audio out of a video. Videos are never split
+  into parts, so the transcription arrives once, at the end of the job, the
+  same way the last part of a voice note does.
+- A video works only if the Whisper server can read it. If the server refuses
+  the file, the reply says so plainly.
 - Files are queued. One file is transcribed at a time.
 
 ## The 20 MB limit
