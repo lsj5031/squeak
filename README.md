@@ -32,10 +32,10 @@ working directory, so an existing WhisperSqueak `.env` keeps working:
 |---|---|---|---|
 | `TELEGRAM_TOKEN` | Yes | - | Bot token from [@BotFather](https://t.me/BotFather) |
 | `ALLOWED_UIDS` | Yes | - | Comma-separated Telegram user IDs that may use the bot |
-| `TRANSCRIBE_ENGINE` | No | `auto` | `auto`, `api` or `hex`. See [Transcription engines](#transcription-engines). Any other value stops the bot |
-| `WHISPER_URL` | No | `http://localhost:18000/v1` | Faster Whisper Server base URL. `/v1` is added when the URL lacks it, with or without a trailing slash. Setting it makes `auto` choose `api` |
+| `TRANSCRIBE_ENGINE` | Yes | - | `api` or `hex`, in any case. Any other value, or no value, stops the bot |
+| `WHISPER_URL` | When `api` | - | Faster Whisper Server base URL. `/v1` is added when the URL lacks it, with or without a trailing slash |
 | `WHISPER_API_KEY` | No | `dummy` | Bearer token for the Whisper server. Set it empty to send no Authorization header |
-| `HEX_BIN` | No | `hex` on `PATH` | Path to the Hex CLI, when it is not on `PATH` |
+| `HEX_BIN` | When `hex` | - | Path to the Hex program. It must name an existing executable file |
 | `SETTINGS_FILE` | No | `user_settings.json` in your config folder: `~/.config/squeak/` on Linux, `~/Library/Application Support/squeak/` on macOS, `%AppData%\squeak\` on Windows | Where per-user model and language are saved |
 | `TELEGRAM_API_URL` | No | - | Local Bot API server, for files over 20 MB |
 
@@ -46,19 +46,21 @@ To find your Telegram user ID, message [@userinfobot](https://t.me/userinfobot).
 
 ## Transcription engines
 
-squeak can transcribe in two ways. The engine is chosen at startup and never
-changes while the bot runs.
+squeak can transcribe in two ways. You choose the engine with
+`TRANSCRIBE_ENGINE`, which is required. If it is missing or holds any value
+other than `api` or `hex`, the bot stops at startup with exit code 1 and says
+what to set. There is no automatic choice.
 
 - **`api`** sends the audio to a Whisper server over HTTP. This is the old
   behaviour. It needs `WHISPER_URL`.
 - **`hex`** runs the local [Hex](https://github.com/anomalyco/hex) CLI as a
-  subprocess. It needs the `hex` program, or `HEX_BIN`. Nothing is downloaded
-  and nothing leaves the machine.
+  subprocess. It needs `HEX_BIN`, the path to the `hex` program. The path must
+  name an existing executable file. squeak does not look on `PATH`. Nothing is
+  downloaded and nothing leaves the machine.
 
-`TRANSCRIBE_ENGINE=auto`, the default, picks `api` when `WHISPER_URL` is set,
-otherwise `hex` when a `hex` binary is on `PATH` (or `HEX_BIN` points at one).
-When neither is there, the bot stops at startup and names both options. The
-bot logs one line that says which engine it chose and why.
+The bot logs one line that shows the engine and the setting it came from:
+`slog.Info("transcription engine", "engine", ..., "from", "TRANSCRIBE_ENGINE")`.
+The line holds no secrets.
 
 Install the Hex CLI:
 
@@ -66,7 +68,7 @@ Install the Hex CLI:
 # macOS
 brew install --cask anomalyco/tap/hex
 
-# Linux, Windows: get the binary and put hex on PATH
+# Linux, Windows: get the binary, then set HEX_BIN to its full path
 ```
 
 In hex mode, `/model` lists the models installed in Hex, with the one Hex has

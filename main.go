@@ -49,7 +49,11 @@ func run() error {
 	} else {
 		transcribe = api.New(cfg.WhisperURL, cfg.WhisperAPIKey)
 	}
-	slog.Info("transcription engine", "engine", cfg.Engine, "because", cfg.EngineReason)
+	slog.Info("transcription engine",
+		"engine", cfg.Engine,
+		"from", "TRANSCRIBE_ENGINE",
+		"hex_bin", cfg.HexBin,
+	)
 
 	handler := bot.New(nil, transcribe, store, bot.Options{
 		AllowedUIDs: cfg.AllowedUIDs,
@@ -73,7 +77,6 @@ func run() error {
 	slog.Info("squeak starting",
 		"version", version,
 		"engine", cfg.Engine,
-		"whisper_url", cfg.WhisperURL,
 		"settings_file", cfg.SettingsFile,
 		"allowed_users", len(cfg.AllowedUIDs),
 		"telegram_api", cfg.TelegramAPIURL,

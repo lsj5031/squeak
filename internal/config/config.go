@@ -3,20 +3,21 @@ package config
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
 
 // Engine names as they appear in TRANSCRIBE_ENGINE.
 const (
-	EngineAuto = "auto"
-	EngineAPI  = "api"
-	EngineHex  = "hex"
+	EngineAPI = "api"
+	EngineHex = "hex"
 )
 
 // Config is every setting the bot needs to run.
@@ -24,7 +25,6 @@ type Config struct {
 	TelegramToken  string
 	AllowedUIDs    []int64
 	Engine         string
-	EngineReason   string
 	HexBin         string
 	WhisperURL     string
 	WhisperAPIKey  string
@@ -38,19 +38,20 @@ type Config struct {
 func Load() (Config, error) {
 	loadDotEnv(".env")
 
-	whisperURL := strings.TrimRight(strings.TrimSpace(envOr("WHISPER_URL", "http://localhost:18000/v1")), "/")
-	if err := validateURL("WHISPER_URL", whisperURL); err != nil {
-		return Config{}, err
-	}
-
-	engineName, hexBin, reason, err := pickEngine(
-		strings.ToLower(strings.TrimSpace(envOr("TRANSCRIBE_ENGINE", EngineAuto))),
-		strings.TrimSpace(os.Getenv("WHISPER_URL")) != "",
+	engineName, hexBin, err := pickEngine(
+		strings.ToLower(strings.TrimSpace(os.Getenv("TRANSCRIBE_ENGINE"))),
+		strings.TrimSpace(os.Getenv("WHISPER_URL")),
 		strings.TrimSpace(os.Getenv("HEX_BIN")),
-		exec.LookPath,
 	)
 	if err != nil {
 		return Config{}, err
+	}
+
+	whisperURL := strings.TrimRight(strings.TrimSpace(os.Getenv("WHISPER_URL")), "/")
+	if engineName == EngineAPI {
+		if err := validateURL("WHISPER_URL", whisperURL); err != nil {
+			return Config{}, err
+		}
 	}
 
 	telegramAPIURL := strings.TrimRight(strings.TrimSpace(os.Getenv("TELEGRAM_API_URL")), "/")
@@ -70,7 +71,6 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-
 	// An empty WHISPER_API_KEY means "send no Authorization header".
 	apiKey := "dummy"
 	if value, ok := os.LookupEnv("WHISPER_API_KEY"); ok {
@@ -81,7 +81,6 @@ func Load() (Config, error) {
 		TelegramToken:  strings.TrimSpace(os.Getenv("TELEGRAM_TOKEN")),
 		AllowedUIDs:    uids,
 		Engine:         engineName,
-		EngineReason:   reason,
 		HexBin:         hexBin,
 		WhisperURL:     whisperURL,
 		WhisperAPIKey:  apiKey,
@@ -98,49 +97,50 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-// pickEngine decides which engine runs and why. It is separate from Load so
-// the choice can be tested without touching the environment.
-func pickEngine(requested string, whisperSet bool, hexBin string, lookPath func(string) (string, error)) (name, bin, reason string, err error) {
-	findHex := func() (string, bool) {
-		if hexBin != "" {
-			if path, err := lookPath(hexBin); err == nil {
-				return path, true
-			}
-			return "", false
-		}
-		path, err := lookPath("hex")
-		return path, err == nil
-	}
-
+// pickEngine checks the engine setting and the setting that engine needs. It
+// is separate from Load so the checks can be tested without a shell.
+func pickEngine(requested, whisperURL, hexBin string) (name, bin string, err error) {
 	switch requested {
+	case "":
+		return "", "", fmt.Errorf("TRANSCRIBE_ENGINE is required: set it to %q or %q", EngineAPI, EngineHex)
+
 	case EngineAPI:
-		return EngineAPI, "", "TRANSCRIBE_ENGINE=api", nil
+		if whisperURL == "" {
+			return "", "", fmt.Errorf("TRANSCRIBE_ENGINE=api needs WHISPER_URL, the Faster Whisper Server base URL")
+		}
+		return EngineAPI, "", nil
 
 	case EngineHex:
-		path, ok := findHex()
-		if !ok {
-			if hexBin != "" {
-				return "", "", "", fmt.Errorf("HEX_BIN points at %q, which is not a program", hexBin)
-			}
-			return "", "", "", fmt.Errorf("TRANSCRIBE_ENGINE=hex needs the hex program on PATH, or set HEX_BIN")
+		if hexBin == "" {
+			return "", "", fmt.Errorf("TRANSCRIBE_ENGINE=hex needs HEX_BIN, the path to the hex program")
 		}
-		return EngineHex, path, "TRANSCRIBE_ENGINE=hex", nil
-
-	case EngineAuto:
-		if whisperSet {
-			return EngineAPI, "", "WHISPER_URL is set", nil
+		if err := checkExecutable(hexBin); err != nil {
+			return "", "", err
 		}
-		if path, ok := findHex(); ok {
-			if hexBin != "" {
-				return EngineHex, path, "HEX_BIN is set", nil
-			}
-			return EngineHex, path, "the hex program is on PATH", nil
-		}
-		return "", "", "", fmt.Errorf("no transcription engine: set WHISPER_URL for a Whisper server, or install hex (https://github.com/anomalyco/hex) or set HEX_BIN, or set TRANSCRIBE_ENGINE")
+		return EngineHex, hexBin, nil
 
 	default:
-		return "", "", "", fmt.Errorf("TRANSCRIBE_ENGINE must be auto, api or hex, got %q", requested)
+		return "", "", fmt.Errorf("TRANSCRIBE_ENGINE must be %q or %q, got %q", EngineAPI, EngineHex, requested)
 	}
+}
+
+// checkExecutable checks that the path names a file this user can run. It does
+// not look along PATH: HEX_BIN must point at the program itself.
+func checkExecutable(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("HEX_BIN points at %q, which does not exist", path)
+		}
+		return fmt.Errorf("HEX_BIN points at %q, which cannot be read: %v", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("HEX_BIN points at %q, which is not a file", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("HEX_BIN points at %q, which is not executable", path)
+	}
+	return nil
 }
 
 // ParseUIDs turns "1, 2,3," into a list of Telegram user IDs. Spaces and
@@ -182,13 +182,6 @@ func validateURL(name, raw string) error {
 		return fmt.Errorf("%s must look like http://host:port/v1, got %q", name, raw)
 	}
 	return nil
-}
-
-func envOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }
 
 // loadDotEnv reads a simple KEY=VALUE file. It never overrides a variable
