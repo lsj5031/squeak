@@ -31,6 +31,16 @@ type Chunk struct {
 	Data []byte
 }
 
+// Supports reports whether Split can cut this file name without a decoder.
+// Every other format is sent whole.
+func Supports(filename string) bool {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".ogg", ".oga", ".opus", ".wav":
+		return true
+	}
+	return false
+}
+
 // Split cuts data into chunks. It returns ErrUnsupported for formats that
 // need a real decoder.
 func Split(data []byte, filename string, opt Options) ([]Chunk, error) {

@@ -37,18 +37,21 @@ working directory, so an existing WhisperSqueak `.env` keeps working:
 | `WHISPER_API_KEY` | No | `dummy` | Bearer token for the Whisper server. Set it empty to send no Authorization header |
 | `HEX_BIN` | When `hex` | - | Full path to the Hex program. It must name an existing executable file, and there is no `PATH` lookup |
 | `SETTINGS_FILE` | No | `user_settings.json` in the squeak folder of your config directory: `~/.config/squeak/` on Linux, `~/Library/Application Support/squeak/` on macOS, `%AppData%\squeak\` on Windows | Where per-user model and language are saved. It must be an absolute path when you set it |
-| `TELEGRAM_API_URL` | No | - | URL of a local Bot API server, for files over 20 MB |
+| `TELEGRAM_API_URL` | No | - | URL of a local Bot API server. Any URL you set is trusted, and it raises the file cap to 2 GiB |
+| `MAX_FILE_SIZE` | No | 20 MB with the public API, 2 GiB with `TELEGRAM_API_URL` | Largest file to accept, in bytes. `20MB`, `1.5GiB` and `4096` all work |
 
 There are no hidden choices. Startup checks every value and stops with exit
 code 1 if one is missing or malformed. It reports every problem in one message,
-so you do not fix them one restart at a time. Only two defaults remain, and both
-are harmless:
+so you do not fix them one restart at a time. Only three defaults remain, and
+all three are harmless:
 
 - `WHISPER_API_KEY` is `dummy`, because a local Whisper server ignores the
   token and the header needs some value.
 - `SETTINGS_FILE` points into your config folder, because the file has to live
   somewhere. If the system has no config folder, startup stops and asks you to
   set `SETTINGS_FILE`; it never writes into the working directory.
+- `MAX_FILE_SIZE` follows the API in use, because Telegram sets both limits.
+  Set it to override them; a value that does not parse stops startup.
 
 The default model is `zai-org/GLM-ASR-Nano-2512`. The default language is
 auto-detect.
@@ -130,21 +133,61 @@ video note works too.
 - A video works only if the Whisper server can read it. If the server refuses
   the file, the reply says so plainly.
 - Files are queued. One file is transcribed at a time.
+- A download goes to a temporary file in the system temp folder as it arrives,
+  so a large file never sits in memory. The file is deleted when the job ends,
+  whether it worked or not. Ogg and WAV files are then cut in memory; every
+  other format is read from the temporary file while it uploads. The reply ends
+  with the size of the file that was transcribed.
 
-## The 20 MB limit
+## File sizes and the local Bot API server
 
-The Telegram Bot API will not hand a bot a file larger than 20 MB. Voice notes
-of about 1.5 hours reach that, and MP3 files reach it much sooner.
+The public Bot API gives a bot no file larger than 20 MB. Voice notes of about
+1.5 hours reach that, and MP3 files reach it much sooner. A local Bot API
+server gives 2 GiB.
 
-For bigger files, run a local Bot API server (it raises the limit to 2 GB) and
-point squeak at it:
+squeak picks the cap from the API in use:
+
+| `TELEGRAM_API_URL` | Cap |
+|---|---|
+| not set (public API) | 20 MB |
+| set (local server) | 2 GiB |
+
+Any URL you set is trusted. squeak does not look at the string to guess whether
+it is local; setting the value is the promise that a local server is there.
+`MAX_FILE_SIZE` replaces the cap when you want another number.
+
+The size is checked twice: against the size Telegram declares, before the
+download starts, and against what actually arrives, for servers that do not
+declare one. A file above the cap gets a short reply. On the public API that
+reply names the local server as the way out. With `TELEGRAM_API_URL` set it
+only gives the limit, because there is no other way out left.
+
+### Run a local Bot API server
+
+Get `api_id` and `api_hash` from <https://my.telegram.org>, then start
+`telegram-bot-api` beside squeak:
 
 ```bash
-TELEGRAM_API_URL=http://localhost:8081 ./squeak
+telegram-bot-api --local \
+  --api-id=<your api id> \
+  --api-hash=<your api hash> \
+  --http-port=8081 \
+  --dir=/var/lib/telegram-bot-api
 ```
 
-You need `api_id` and `api_hash` from https://my.telegram.org to start that
-server. See the [Bot API server guide](https://github.com/tdlib/telegram-bot-api).
+- `--local` lets the server hand files on this machine to a bot.
+- `--http-port` is the port squeak talks to. 8081 is the usual choice.
+- `--dir` is the folder the server uses for its own files. Give it several GB
+  of disk: a 2 GiB video needs that room while it is processed.
+- Then set `TELEGRAM_API_URL=http://127.0.0.1:8081` for squeak.
+
+The server must be running while squeak runs; squeak does not start it. The
+local server also makes the upload faster, because the file goes from Telegram
+to the local server and from there to squeak over the loopback address, so it
+does not cross the internet twice.
+
+See the [Bot API server guide](https://github.com/tdlib/telegram-bot-api) for
+build steps and the other flags.
 
 ## Build and test
 

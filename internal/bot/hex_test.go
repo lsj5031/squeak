@@ -53,8 +53,12 @@ func TestHexModeSendsOneMessageAndEditsOnce(t *testing.T) {
 	if sent := h.sent(); len(sent) != 1 || sent[0] != "Transcribing…" {
 		t.Fatalf("sent = %q, want one Transcribing… message", sent)
 	}
-	if edited := h.edited(); len(edited) != 1 || edited[0] != "hello from hex" {
+	edited := h.edited()
+	if len(edited) != 1 || !strings.HasPrefix(edited[0], "hello from hex") {
 		t.Fatalf("edited = %q, want one final edit", edited)
+	}
+	if !strings.Contains(edited[0], "File size: ") {
+		t.Fatalf("edited = %q, want the file size", edited[0])
 	}
 	if len(eng.requests) != 1 {
 		t.Fatalf("hex was called %d times, want one file", len(eng.requests))

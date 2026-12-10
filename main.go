@@ -58,6 +58,8 @@ func run() error {
 	handler := bot.New(nil, transcribe, store, bot.Options{
 		AllowedUIDs: cfg.AllowedUIDs,
 		Chunk:       audio.DefaultOptions(),
+		MaxFileSize: cfg.MaxFileSize,
+		LocalAPI:    cfg.TelegramAPIURL != "",
 	})
 
 	options := []tgbot.Option{tgbot.WithDefaultHandler(handler.HandleUpdate)}
@@ -80,6 +82,7 @@ func run() error {
 		"settings_file", cfg.SettingsFile,
 		"allowed_users", len(cfg.AllowedUIDs),
 		"telegram_api", cfg.TelegramAPIURL,
+		"max_file_bytes", cfg.MaxFileSize,
 	)
 
 	go handler.Run(ctx)

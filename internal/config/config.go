@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +20,15 @@ import (
 const (
 	EngineAPI = "api"
 	EngineHex = "hex"
+)
+
+// The default file-size cap, in bytes. The cap follows the API in use, so it
+// is never a hidden number.
+const (
+	// PublicMaxFileSize is the download limit of the public Bot API.
+	PublicMaxFileSize = int64(20 << 20)
+	// LocalMaxFileSize is the download limit of a local Bot API server.
+	LocalMaxFileSize = int64(2 << 30)
 )
 
 // botTokenPattern is the shape of a Telegram bot token: an ID, a colon, and
@@ -48,6 +58,8 @@ type Config struct {
 	WhisperAPIKey  string
 	SettingsFile   string
 	TelegramAPIURL string
+	// MaxFileSize is the largest file to accept, in bytes.
+	MaxFileSize int64
 }
 
 // Load reads .env from the working directory, then the environment.
@@ -98,6 +110,19 @@ func Load() (Config, error) {
 		add(validateURL("TELEGRAM_API_URL", telegramAPIURL))
 	}
 
+	// The cap belongs to the API: the public one stops at 20 MB, a local
+	// server takes 2 GiB. MAX_FILE_SIZE replaces it, and a value that does
+	// not parse stops startup.
+	maxFileSize := PublicMaxFileSize
+	if telegramAPIURL != "" {
+		maxFileSize = LocalMaxFileSize
+	}
+	if raw := read("MAX_FILE_SIZE"); raw != "" {
+		size, err := parseSize(raw)
+		add(err)
+		maxFileSize = size
+	}
+
 	settingsFile := settingsRaw
 	if settingsFile == "" {
 		path, err := defaultSettingsFile()
@@ -126,7 +151,40 @@ func Load() (Config, error) {
 		WhisperAPIKey:  apiKey,
 		SettingsFile:   settingsFile,
 		TelegramAPIURL: telegramAPIURL,
+		MaxFileSize:    maxFileSize,
 	}, nil
+}
+
+// parseSize reads a byte count such as "4096", "20MB" or "1.5GiB". A suffix
+// counts powers of 1024, so 20MB is 20 * 1024 * 1024 bytes.
+func parseSize(raw string) (int64, error) {
+	value := strings.ToUpper(strings.TrimSpace(raw))
+	multiplier := int64(1)
+	for _, unit := range []struct {
+		suffix     string
+		multiplier int64
+	}{
+		{"KIB", 1 << 10}, {"MIB", 1 << 20}, {"GIB", 1 << 30},
+		{"KB", 1 << 10}, {"MB", 1 << 20}, {"GB", 1 << 30},
+		{"B", 1},
+	} {
+		if strings.HasSuffix(value, unit.suffix) {
+			multiplier = unit.multiplier
+			value = strings.TrimSpace(strings.TrimSuffix(value, unit.suffix))
+			break
+		}
+	}
+
+	number, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
+		return 0, fmt.Errorf("MAX_FILE_SIZE must be a size such as 20MB or 2GiB, got %q", raw)
+	}
+
+	size := number * float64(multiplier)
+	if size < 1 || size > math.MaxInt64 {
+		return 0, fmt.Errorf("MAX_FILE_SIZE must be a size such as 20MB or 2GiB, got %q", raw)
+	}
+	return int64(size), nil
 }
 
 // pickEngine checks the engine setting and the setting that engine needs. It

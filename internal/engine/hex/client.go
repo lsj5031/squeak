@@ -85,22 +85,27 @@ func (c *Client) Models(ctx context.Context) ([]engine.Model, error) {
 	return models, nil
 }
 
-// Transcribe writes the file to a temporary path and asks hex for its text.
-// Hex splits long files itself, so the whole file is passed once.
+// Transcribe asks hex for the text of one file. Hex splits long files itself,
+// so the whole file is passed once. A file on disk is passed by its path, so
+// it is not copied.
 func (c *Client) Transcribe(ctx context.Context, req engine.Request) (string, error) {
-	if len(req.Data) == 0 {
-		return "", &engine.Failure{Detail: "the file is empty"}
-	}
+	name := req.Path
+	if name == "" {
+		if len(req.Data) == 0 {
+			return "", &engine.Failure{Detail: "the file is empty"}
+		}
 
-	ext := filepath.Ext(req.Filename)
-	if ext == "" {
-		ext = ".wav"
+		ext := filepath.Ext(req.Filename)
+		if ext == "" {
+			ext = ".wav"
+		}
+		temp, err := writeTemp(req.Data, ext)
+		if err != nil {
+			return "", &engine.Failure{Detail: "could not write a temporary file"}
+		}
+		defer os.Remove(temp)
+		name = temp
 	}
-	name, err := writeTemp(req.Data, ext)
-	if err != nil {
-		return "", &engine.Failure{Detail: "could not write a temporary file"}
-	}
-	defer os.Remove(name)
 
 	args := []string{"transcribe", name}
 	if req.Model != "" {

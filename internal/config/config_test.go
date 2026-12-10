@@ -21,6 +21,7 @@ func setAPIEnv(t *testing.T) {
 	t.Setenv("HEX_BIN", "")
 	t.Setenv("TELEGRAM_API_URL", "")
 	t.Setenv("SETTINGS_FILE", "")
+	t.Setenv("MAX_FILE_SIZE", "")
 }
 
 // hexProgram writes a small executable file and returns its path.
@@ -377,6 +378,77 @@ func TestLoadKeepsSettingsOutOfTheWorkingDirectory(t *testing.T) {
 	}
 	if strings.HasPrefix(cfg.SettingsFile, here) {
 		t.Fatalf("settings path %q points into the working directory", cfg.SettingsFile)
+	}
+}
+
+func TestParseSize(t *testing.T) {
+	cases := map[string]int64{
+		"4096":    4096,
+		"20MB":    20 << 20,
+		" 20 mb ": 20 << 20,
+		"1.5GiB":  3 << 29,
+		"500KB":   500 << 10,
+		"2GB":     2 << 30,
+		"12B":     12,
+	}
+	for raw, want := range cases {
+		got, err := parseSize(raw)
+		if err != nil {
+			t.Fatalf("parseSize(%q): %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("parseSize(%q) = %d, want %d", raw, got, want)
+		}
+	}
+}
+
+func TestParseSizeRejectsJunk(t *testing.T) {
+	for _, raw := range []string{"twelve", "0", "-5MB", "MB", "1e400", ""} {
+		if _, err := parseSize(raw); err == nil {
+			t.Fatalf("parseSize(%q) gave no error", raw)
+		}
+	}
+}
+
+func TestLoadPicksTheCapPerAPI(t *testing.T) {
+	cases := []struct {
+		name   string
+		apiURL string
+		size   string
+		want   int64
+	}{
+		{name: "public", want: PublicMaxFileSize},
+		{name: "local server", apiURL: "http://localhost:8081", want: LocalMaxFileSize},
+		{name: "explicit", size: "100MB", want: 100 << 20},
+		{name: "explicit with a local server", apiURL: "http://localhost:8081", size: "1.5GiB", want: 3 << 29},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			setAPIEnv(t)
+			t.Setenv("TELEGRAM_API_URL", tc.apiURL)
+			t.Setenv("MAX_FILE_SIZE", tc.size)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if cfg.MaxFileSize != tc.want {
+				t.Fatalf("cap = %d, want %d", cfg.MaxFileSize, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsABadCap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setAPIEnv(t)
+	t.Setenv("MAX_FILE_SIZE", "twenty")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "MAX_FILE_SIZE") {
+		t.Fatalf("got %v, want a MAX_FILE_SIZE error", err)
 	}
 }
 

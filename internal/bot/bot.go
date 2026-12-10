@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -30,8 +31,10 @@ const (
 	editInterval = time.Second
 	// 3 columns of 10 rows of languages per page.
 	languagePageSize = 30
-	// The Bot API does not hand out bigger files.
-	maxFileSize = 20 << 20
+	// The public Bot API does not hand out bigger files.
+	publicMaxFileSize = 20 << 20
+	// A local Bot API server takes files up to 2 GiB.
+	localMaxFileSize = 2 << 30
 
 	tooBigText           = "That file is too big for the Bot API (20 MB). Use the local Bot API server."
 	unsupportedMediaText = "I can only transcribe audio and video. Send a voice note or a file."
@@ -58,6 +61,12 @@ type Options struct {
 	AllowedUIDs []int64
 	Chunk       audio.Options
 	QueueSize   int
+	// MaxFileSize is the largest file to accept, in bytes. Zero means the
+	// public Bot API limit.
+	MaxFileSize int64
+	// LocalAPI says the bot talks to a local Bot API server. That server
+	// takes bigger files, so the message about the public limit is wrong.
+	LocalAPI bool
 	// OnJobDone runs after every job. Tests use it to wait for the worker.
 	OnJobDone func()
 }
@@ -91,11 +100,13 @@ type Bot struct {
 	http     *http.Client
 	allowed  map[int64]bool
 
-	chunkOpts audio.Options
-	queue     chan *job
-	onJobDone func()
-	now       func() time.Time
-	sleep     func(time.Duration)
+	chunkOpts   audio.Options
+	maxFileSize int64
+	localAPI    bool
+	queue       chan *job
+	onJobDone   func()
+	now         func() time.Time
+	sleep       func(time.Duration)
 
 	modelsMu sync.Mutex
 	models   []engine.Model
@@ -113,18 +124,26 @@ func New(api *tgbot.Bot, transcribe engine.Engine, store *settings.Store, opt Op
 	if opt.QueueSize <= 0 {
 		opt.QueueSize = 100
 	}
+	if opt.MaxFileSize <= 0 {
+		opt.MaxFileSize = publicMaxFileSize
+		if opt.LocalAPI {
+			opt.MaxFileSize = localMaxFileSize
+		}
+	}
 
 	return &Bot{
-		api:       api,
-		engine:    transcribe,
-		settings:  store,
-		http:      &http.Client{Timeout: 2 * time.Minute},
-		allowed:   allowed,
-		chunkOpts: opt.Chunk,
-		queue:     make(chan *job, opt.QueueSize),
-		onJobDone: opt.OnJobDone,
-		now:       time.Now,
-		sleep:     time.Sleep,
+		api:         api,
+		engine:      transcribe,
+		settings:    store,
+		http:        &http.Client{Timeout: 2 * time.Minute},
+		allowed:     allowed,
+		chunkOpts:   opt.Chunk,
+		maxFileSize: opt.MaxFileSize,
+		localAPI:    opt.LocalAPI,
+		queue:       make(chan *job, opt.QueueSize),
+		onJobDone:   opt.OnJobDone,
+		now:         time.Now,
+		sleep:       time.Sleep,
 	}
 }
 
@@ -732,8 +751,8 @@ func supportsLanguage(model engine.Model, code string) bool {
 func (b *Bot) process(ctx context.Context, j *job) {
 	started := time.Now()
 
-	if j.fileSize > maxFileSize {
-		b.sendText(ctx, j.chatID, j.messageID, tooBigText, nil)
+	if j.fileSize > b.maxFileSize {
+		b.sendText(ctx, j.chatID, j.messageID, b.refusedText(), nil)
 		return
 	}
 
@@ -746,42 +765,33 @@ func (b *Bot) process(ctx context.Context, j *job) {
 		return
 	}
 
-	data, err := b.download(ctx, j)
+	path, size, err := b.download(ctx, j)
 	if err != nil {
 		if ctx.Err() != nil {
 			slog.Info("job cancelled during the download", "file", j.filename)
+			return
+		}
+		if errors.Is(err, errTooBig) {
+			b.editText(ctx, j.chatID, status.ID, b.refusedText(), nil)
 			return
 		}
 		slog.Warn("download media", "error", err, "file", j.filename)
 		b.editText(ctx, j.chatID, status.ID, "Could not get the file: "+err.Error(), nil)
 		return
 	}
+	defer os.Remove(path)
 
-	chunks := []audio.Chunk{{Name: j.filename, Data: data}}
-	if !b.isHex() {
-		// Hex splits the file itself, so only the API engine needs chunks.
-		cut, err := audio.Split(data, j.filename, b.chunkOpts)
-		if err != nil {
-			if !errors.Is(err, audio.ErrUnsupported) {
-				// The file claims a format we can cut, and the cut failed.
-				slog.Warn("read media", "error", err, "file", j.filename)
-				b.editText(ctx, j.chatID, status.ID, "Could not read the file: "+err.Error(), nil)
-				return
-			}
-		} else {
-			chunks = cut
-		}
+	requests, err := b.requestsFor(j, path, picked)
+	if err != nil {
+		slog.Warn("read media", "error", err, "file", j.filename)
+		b.editText(ctx, j.chatID, status.ID, "Could not read the file: "+err.Error(), nil)
+		return
 	}
 
 	s := newStream(b.api, j.chatID, status.ID, b.now, b.sleep)
-	parts := make([]string, 0, len(chunks))
-	for _, chunk := range chunks {
-		text, err := b.engine.Transcribe(ctx, engine.Request{
-			Filename: chunk.Name,
-			Data:     chunk.Data,
-			Model:    picked.model,
-			Language: picked.language,
-		})
+	parts := make([]string, 0, len(requests))
+	for _, request := range requests {
+		text, err := b.engine.Transcribe(ctx, request)
 		if err != nil {
 			if ctx.Err() != nil {
 				slog.Info("job cancelled during transcription", "file", j.filename)
@@ -800,9 +810,62 @@ func (b *Bot) process(ctx context.Context, j *job) {
 	}
 
 	full := strings.Join(parts, " ")
-	s.finish(ctx, full)
+	if full == "" {
+		full = "No speech detected."
+	}
+	s.finish(ctx, full+sizeFooter(size))
 	slog.Info("transcribed", "user", j.userID, "file", j.filename,
-		"chunks", len(chunks), "chars", len(full), "took", time.Since(started).Round(time.Millisecond))
+		"chunks", len(requests), "bytes", size, "chars", len(full), "took", time.Since(started).Round(time.Millisecond))
+}
+
+// refusedText says why a file is too big. The hint about the local Bot API
+// server only helps on the public API, where it is the way out.
+func (b *Bot) refusedText() string {
+	if b.localAPI {
+		return fmt.Sprintf("That file is too big. This Bot API server takes files up to %s.", humanSize(b.maxFileSize))
+	}
+	return fmt.Sprintf("That file is too big for the Bot API (%s). Use the local Bot API server.", humanSize(b.maxFileSize))
+}
+
+// requestsFor prepares what the engine gets. A format the chunker understands
+// is cut in memory; any other file is handed over as a path, so its size does
+// not matter.
+func (b *Bot) requestsFor(j *job, path string, picked choice) ([]engine.Request, error) {
+	whole := engine.Request{
+		Filename: j.filename,
+		Path:     path,
+		Model:    picked.model,
+		Language: picked.language,
+	}
+
+	// Hex splits the file itself, and other formats cannot be cut.
+	if b.isHex() || !audio.Supports(j.filename) {
+		return []engine.Request{whole}, nil
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cut, err := audio.Split(data, j.filename, b.chunkOpts)
+	if err != nil {
+		if errors.Is(err, audio.ErrUnsupported) {
+			// The cutter cannot read this file; the server can still try.
+			return []engine.Request{whole}, nil
+		}
+		return nil, err
+	}
+
+	requests := make([]engine.Request, 0, len(cut))
+	for _, chunk := range cut {
+		requests = append(requests, engine.Request{
+			Filename: chunk.Name,
+			Data:     chunk.Data,
+			Model:    picked.model,
+			Language: picked.language,
+		})
+	}
+	return requests, nil
 }
 
 func (b *Bot) statusText(j *job, picked choice) string {
@@ -832,41 +895,99 @@ func failureText(eng engine.Engine, j *job, err error) string {
 	return failure.Message()
 }
 
-func (b *Bot) download(ctx context.Context, j *job) ([]byte, error) {
-	if j.fileSize > maxFileSize {
-		return nil, fmt.Errorf("the file is larger than 20 MB; see the README for the local Bot API server")
+// errTooBig means the file is above the limit for this API.
+var errTooBig = errors.New("the file is too big")
+
+// download saves the file into a temporary file and returns its path and its
+// real size. The file goes to disk as it arrives, so a large file never sits
+// in memory. The caller removes the file.
+func (b *Bot) download(ctx context.Context, j *job) (string, int64, error) {
+	if j.fileSize > b.maxFileSize {
+		return "", 0, errTooBig
 	}
 
 	file, err := b.api.GetFile(ctx, &tgbot.GetFileParams{FileID: j.fileID})
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.api.FileDownloadLink(file), nil)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
 	resp, err := b.http.Do(req)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download failed: %s", resp.Status)
+		return "", 0, fmt.Errorf("download failed: %s", resp.Status)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxFileSize+1))
+	tmp, err := tempFile(j.filename)
 	if err != nil {
-		return nil, err
+		return "", 0, fmt.Errorf("could not make a temporary file: %w", err)
 	}
-	if len(data) > maxFileSize {
-		return nil, fmt.Errorf("the file is larger than 20 MB; see the README for the local Bot API server")
+	path := tmp.Name()
+
+	size, err := io.Copy(tmp, io.LimitReader(resp.Body, b.maxFileSize+1))
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("the download was empty")
+	if err != nil {
+		os.Remove(path)
+		return "", 0, err
 	}
-	return data, nil
+	// Some servers do not declare a size, so check what arrived as well.
+	if size > b.maxFileSize {
+		os.Remove(path)
+		return "", 0, errTooBig
+	}
+	if size == 0 {
+		os.Remove(path)
+		return "", 0, fmt.Errorf("the download was empty")
+	}
+	return path, size, nil
+}
+
+// tempFile makes a temporary file with the same extension as name, so a tool
+// that reads the extension still sees the format.
+func tempFile(name string) (*os.File, error) {
+	ext := filepath.Ext(name)
+	if len(ext) < 2 || len(ext) > 10 {
+		ext = ""
+	} else {
+		for _, r := range ext[1:] {
+			if !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9') {
+				ext = ""
+				break
+			}
+		}
+	}
+	return os.CreateTemp("", "squeak-*"+ext)
+}
+
+// sizeFooter says how big the transcribed file was.
+func sizeFooter(size int64) string {
+	return "\n\nFile size: " + humanSize(size)
+}
+
+// humanSize says a byte count the way a person reads it.
+func humanSize(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return trimZero(fmt.Sprintf("%.1f", float64(n)/(1<<30))) + " GiB"
+	case n >= 1<<20:
+		return trimZero(fmt.Sprintf("%.1f", float64(n)/(1<<20))) + " MB"
+	case n >= 1<<10:
+		return trimZero(fmt.Sprintf("%.1f", float64(n)/(1<<10))) + " KB"
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+func trimZero(text string) string {
+	return strings.TrimSuffix(text, ".0")
 }
 
 func (b *Bot) sendText(ctx context.Context, chatID int64, replyTo int, text string, markup models.ReplyMarkup) (*models.Message, error) {

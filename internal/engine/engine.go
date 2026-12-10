@@ -18,7 +18,12 @@ type Model struct {
 // Request is one file to transcribe.
 type Request struct {
 	Filename string
-	Data     []byte
+	// Data holds a small file in memory.
+	Data []byte
+	// Path points at the same file on disk. When it is set, the engine reads
+	// the file instead of Data, so a large file never sits in memory. The
+	// owner of the file deletes it; the engine must leave it alone.
+	Path string
 	// Model is empty when the engine should use its own choice.
 	Model string
 	// Language is empty for auto-detect.

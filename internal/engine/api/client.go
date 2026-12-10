@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -90,7 +91,7 @@ func (c *Client) Models(ctx context.Context) ([]engine.Model, error) {
 
 // Transcribe sends one file and returns its text.
 func (c *Client) Transcribe(ctx context.Context, req engine.Request) (string, error) {
-	text, err := c.transcribe(ctx, req.Filename, req.Data, req.Model, req.Language)
+	text, err := c.transcribe(ctx, req)
 	if err != nil {
 		return "", failure(err)
 	}
@@ -134,10 +135,10 @@ func (c *Client) modelIDs(ctx context.Context) ([]string, error) {
 
 // transcribe sends one audio file and returns its text.
 // It retries a few times when the server is busy or down.
-func (c *Client) transcribe(ctx context.Context, filename string, data []byte, model, language string) (string, error) {
+func (c *Client) transcribe(ctx context.Context, req engine.Request) (string, error) {
 	var last error
 	for attempt := 1; attempt <= c.attempts; attempt++ {
-		text, err := c.transcribeOnce(ctx, filename, data, model, language)
+		text, err := c.transcribeOnce(ctx, req)
 		if err == nil {
 			return text, nil
 		}
@@ -159,34 +160,19 @@ func (c *Client) transcribe(ctx context.Context, filename string, data []byte, m
 	return "", last
 }
 
-func (c *Client) transcribeOnce(ctx context.Context, filename string, data []byte, model, language string) (string, error) {
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
-
-	if err := form.WriteField("model", model); err != nil {
-		return "", err
-	}
-	if language != "" {
-		if err := form.WriteField("language", language); err != nil {
-			return "", err
-		}
-	}
-	part, err := form.CreateFormFile("file", filename)
+func (c *Client) transcribeOnce(ctx context.Context, file engine.Request) (string, error) {
+	upload, err := newUpload(file)
 	if err != nil {
 		return "", err
 	}
-	if _, err := part.Write(data); err != nil {
-		return "", err
-	}
-	if err := form.Close(); err != nil {
-		return "", err
-	}
+	defer upload.close()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/audio/transcriptions", &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/audio/transcriptions", upload.body)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", form.FormDataContentType())
+	req.ContentLength = upload.length
+	req.Header.Set("Content-Type", upload.contentType)
 	c.authorize(req)
 
 	resp, err := c.http.Do(req)
@@ -210,6 +196,74 @@ func (c *Client) transcribeOnce(ctx context.Context, filename string, data []byt
 		return "", &Error{Message: "the response has no text field", Retryable: true}
 	}
 	return *payload.Text, nil
+}
+
+// upload is a multipart body. The audio stays on disk while it is sent, so a
+// large file never sits in memory.
+type upload struct {
+	body        io.Reader
+	contentType string
+	length      int64
+	close       func()
+}
+
+// newUpload builds the multipart body for file. It sets the length itself, so
+// the server sees a normal request and not a chunked one.
+func newUpload(file engine.Request) (*upload, error) {
+	var head bytes.Buffer
+	form := multipart.NewWriter(&head)
+
+	if err := form.WriteField("model", file.Model); err != nil {
+		return nil, err
+	}
+	if file.Language != "" {
+		if err := form.WriteField("language", file.Language); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := form.CreateFormFile("file", file.Filename); err != nil {
+		return nil, err
+	}
+
+	// The head holds the fields and the file header. Closing an empty part
+	// gives the closing boundary, so the length can be computed up front.
+	prefix := append([]byte(nil), head.Bytes()...)
+	head.Reset()
+	if err := form.Close(); err != nil {
+		return nil, err
+	}
+	suffix := append([]byte(nil), head.Bytes()...)
+
+	source := io.Reader(bytes.NewReader(file.Data))
+	size := int64(len(file.Data))
+	closeFile := func() {}
+	if file.Path != "" {
+		opened, openedSize, closeOpened, err := openFile(file.Path)
+		if err != nil {
+			return nil, err
+		}
+		source, size, closeFile = opened, openedSize, closeOpened
+	}
+
+	return &upload{
+		body:        io.MultiReader(bytes.NewReader(prefix), source, bytes.NewReader(suffix)),
+		contentType: form.FormDataContentType(),
+		length:      int64(len(prefix)) + size + int64(len(suffix)),
+		close:       closeFile,
+	}, nil
+}
+
+func openFile(path string) (io.Reader, int64, func(), error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, 0, nil, err
+	}
+	return file, info.Size(), func() { file.Close() }, nil
 }
 
 func (c *Client) authorize(req *http.Request) {

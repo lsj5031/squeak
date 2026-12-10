@@ -124,11 +124,12 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"file_path":      "voice/voice.ogg",
 		})
 
-	case strings.HasSuffix(r.URL.Path, ".ogg"):
+	case r.Method == http.MethodGet:
+		// Every download link serves the same body.
 		f.mu.Lock()
 		data := f.audio
 		f.mu.Unlock()
-		w.Header().Set("Content-Type", "audio/ogg")
+		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write(data)
 
 	default:
@@ -277,7 +278,7 @@ func TestVoiceFlowAgainstFakeServers(t *testing.T) {
 	for i := range want {
 		want[i] = fmt.Sprintf("part %d", i+1)
 	}
-	expected := strings.Join(want, " ")
+	expected := strings.Join(want, " ") + sizeFooter(int64(len(fixture)))
 
 	last := telegram.edited[len(telegram.edited)-1]
 	if last != expected {
