@@ -30,14 +30,25 @@ working directory, so an existing WhisperSqueak `.env` keeps working:
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `TELEGRAM_TOKEN` | Yes | - | Bot token from [@BotFather](https://t.me/BotFather) |
-| `ALLOWED_UIDS` | Yes | - | Comma-separated Telegram user IDs that may use the bot |
-| `TRANSCRIBE_ENGINE` | Yes | - | `api` or `hex`, in any case. Any other value, or no value, stops the bot |
-| `WHISPER_URL` | When `api` | - | Faster Whisper Server base URL. `/v1` is added when the URL lacks it, with or without a trailing slash |
+| `TELEGRAM_TOKEN` | Yes | - | Bot token from [@BotFather](https://t.me/BotFather). It must look like `123456789:AA...` |
+| `ALLOWED_UIDS` | Yes | - | Comma-separated Telegram user IDs that may use the bot. Every entry must be a positive number, and an empty entry is an error |
+| `TRANSCRIBE_ENGINE` | Yes | - | `api` or `hex`, in any case |
+| `WHISPER_URL` | When `api` | - | Faster Whisper Server base URL, with `http` or `https` and a host. `/v1` is added when the URL lacks it, with or without a trailing slash |
 | `WHISPER_API_KEY` | No | `dummy` | Bearer token for the Whisper server. Set it empty to send no Authorization header |
-| `HEX_BIN` | When `hex` | - | Path to the Hex program. It must name an existing executable file |
-| `SETTINGS_FILE` | No | `user_settings.json` in your config folder: `~/.config/squeak/` on Linux, `~/Library/Application Support/squeak/` on macOS, `%AppData%\squeak\` on Windows | Where per-user model and language are saved |
-| `TELEGRAM_API_URL` | No | - | Local Bot API server, for files over 20 MB |
+| `HEX_BIN` | When `hex` | - | Full path to the Hex program. It must name an existing executable file, and there is no `PATH` lookup |
+| `SETTINGS_FILE` | No | `user_settings.json` in the squeak folder of your config directory: `~/.config/squeak/` on Linux, `~/Library/Application Support/squeak/` on macOS, `%AppData%\squeak\` on Windows | Where per-user model and language are saved. It must be an absolute path when you set it |
+| `TELEGRAM_API_URL` | No | - | URL of a local Bot API server, for files over 20 MB |
+
+There are no hidden choices. Startup checks every value and stops with exit
+code 1 if one is missing or malformed. It reports every problem in one message,
+so you do not fix them one restart at a time. Only two defaults remain, and both
+are harmless:
+
+- `WHISPER_API_KEY` is `dummy`, because a local Whisper server ignores the
+  token and the header needs some value.
+- `SETTINGS_FILE` points into your config folder, because the file has to live
+  somewhere. If the system has no config folder, startup stops and asks you to
+  set `SETTINGS_FILE`; it never writes into the working directory.
 
 The default model is `zai-org/GLM-ASR-Nano-2512`. The default language is
 auto-detect.

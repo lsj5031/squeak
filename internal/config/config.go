@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,6 +20,23 @@ const (
 	EngineAPI = "api"
 	EngineHex = "hex"
 )
+
+// botTokenPattern is the shape of a Telegram bot token: an ID, a colon, and
+// 35 characters of secret.
+var botTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]{35}$`)
+
+// LoadError lists every setting that stops startup, so a new user does not
+// fix them one restart at a time.
+type LoadError struct {
+	Problems []string
+}
+
+func (e *LoadError) Error() string {
+	if len(e.Problems) == 1 {
+		return e.Problems[0]
+	}
+	return "fix these settings before starting: " + strings.Join(e.Problems, "; ")
+}
 
 // Config is every setting the bot needs to run.
 type Config struct {
@@ -38,37 +56,59 @@ type Config struct {
 func Load() (Config, error) {
 	loadDotEnv(".env")
 
-	engineName, hexBin, err := pickEngine(
-		strings.ToLower(strings.TrimSpace(os.Getenv("TRANSCRIBE_ENGINE"))),
-		strings.TrimSpace(os.Getenv("WHISPER_URL")),
-		strings.TrimSpace(os.Getenv("HEX_BIN")),
-	)
-	if err != nil {
-		return Config{}, err
-	}
+	read := func(key string) string { return strings.TrimSpace(os.Getenv(key)) }
 
-	whisperURL := strings.TrimRight(strings.TrimSpace(os.Getenv("WHISPER_URL")), "/")
-	if engineName == EngineAPI {
-		if err := validateURL("WHISPER_URL", whisperURL); err != nil {
-			return Config{}, err
+	token := read("TELEGRAM_TOKEN")
+	uidsRaw := read("ALLOWED_UIDS")
+	engineName := strings.ToLower(read("TRANSCRIBE_ENGINE"))
+	hexBin := read("HEX_BIN")
+	whisperURL := strings.TrimRight(read("WHISPER_URL"), "/")
+	telegramAPIURL := strings.TrimRight(read("TELEGRAM_API_URL"), "/")
+	settingsRaw := read("SETTINGS_FILE")
+
+	var problems []string
+	add := func(err error) {
+		if err != nil {
+			problems = append(problems, err.Error())
 		}
 	}
 
-	telegramAPIURL := strings.TrimRight(strings.TrimSpace(os.Getenv("TELEGRAM_API_URL")), "/")
+	if token == "" {
+		problems = append(problems, "TELEGRAM_TOKEN is required")
+	} else if !botTokenPattern.MatchString(token) {
+		problems = append(problems, "TELEGRAM_TOKEN does not look like a bot token: get one from @BotFather")
+	}
+
+	var uids []int64
+	if uidsRaw == "" {
+		problems = append(problems, "ALLOWED_UIDS is required (comma-separated user IDs)")
+	} else {
+		parsed, err := ParseUIDs(uidsRaw)
+		add(err)
+		uids = parsed
+	}
+
+	engine, hexPath, err := pickEngine(engineName, whisperURL, hexBin)
+	add(err)
+
+	if whisperURL != "" {
+		add(validateURL("WHISPER_URL", whisperURL))
+	}
 	if telegramAPIURL != "" {
-		if err := validateURL("TELEGRAM_API_URL", telegramAPIURL); err != nil {
-			return Config{}, err
-		}
+		add(validateURL("TELEGRAM_API_URL", telegramAPIURL))
 	}
 
-	settingsFile := strings.TrimSpace(os.Getenv("SETTINGS_FILE"))
+	settingsFile := settingsRaw
 	if settingsFile == "" {
-		settingsFile = defaultSettingsFile()
+		path, err := defaultSettingsFile()
+		add(err)
+		settingsFile = path
+	} else if !filepath.IsAbs(settingsFile) {
+		add(fmt.Errorf("SETTINGS_FILE must be an absolute path, got %q", settingsFile))
 	}
 
-	uids, err := ParseUIDs(os.Getenv("ALLOWED_UIDS"))
-	if err != nil {
-		return Config{}, err
+	if len(problems) > 0 {
+		return Config{}, &LoadError{Problems: problems}
 	}
 
 	// An empty WHISPER_API_KEY means "send no Authorization header".
@@ -77,24 +117,16 @@ func Load() (Config, error) {
 		apiKey = value
 	}
 
-	cfg := Config{
-		TelegramToken:  strings.TrimSpace(os.Getenv("TELEGRAM_TOKEN")),
+	return Config{
+		TelegramToken:  token,
 		AllowedUIDs:    uids,
-		Engine:         engineName,
-		HexBin:         hexBin,
+		Engine:         engine,
+		HexBin:         hexPath,
 		WhisperURL:     whisperURL,
 		WhisperAPIKey:  apiKey,
 		SettingsFile:   settingsFile,
 		TelegramAPIURL: telegramAPIURL,
-	}
-
-	if cfg.TelegramToken == "" {
-		return Config{}, fmt.Errorf("TELEGRAM_TOKEN is required")
-	}
-	if len(cfg.AllowedUIDs) == 0 {
-		return Config{}, fmt.Errorf("ALLOWED_UIDS is required (comma-separated user IDs)")
-	}
-	return cfg, nil
+	}, nil
 }
 
 // pickEngine checks the engine setting and the setting that engine needs. It
@@ -143,18 +175,19 @@ func checkExecutable(path string) error {
 	return nil
 }
 
-// ParseUIDs turns "1, 2,3," into a list of Telegram user IDs. Spaces and
-// empty entries are skipped.
+// ParseUIDs turns "1, 2, 3" into a list of Telegram user IDs. Spaces around
+// an entry are allowed. Every entry must be a positive integer; a missing
+// entry is an error, not something to skip.
 func ParseUIDs(raw string) ([]int64, error) {
 	var uids []int64
-	for _, part := range strings.Split(raw, ",") {
+	for i, part := range strings.Split(raw, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
-			continue
+			return nil, fmt.Errorf("ALLOWED_UIDS: entry %d is empty", i+1)
 		}
 		uid, err := strconv.ParseInt(part, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("ALLOWED_UIDS: %q is not a user ID", part)
+		if err != nil || uid <= 0 {
+			return nil, fmt.Errorf("ALLOWED_UIDS: %q is not a positive user ID", part)
 		}
 		uids = append(uids, uid)
 	}
@@ -162,15 +195,14 @@ func ParseUIDs(raw string) ([]int64, error) {
 }
 
 // defaultSettingsFile keeps the settings out of the working directory, which
-// may be read only.
-func defaultSettingsFile() string {
-	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-		return filepath.Join(dir, "squeak", "user_settings.json")
+// may be read only. There is no other fallback: a machine without a config
+// folder must set SETTINGS_FILE.
+func defaultSettingsFile() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		return "", fmt.Errorf("SETTINGS_FILE is not set, and this system has no config folder: set SETTINGS_FILE to a full path")
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".squeak", "user_settings.json")
-	}
-	return "user_settings.json"
+	return filepath.Join(dir, "squeak", "user_settings.json"), nil
 }
 
 func validateURL(name, raw string) error {

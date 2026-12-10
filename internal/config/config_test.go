@@ -7,17 +7,41 @@ import (
 	"testing"
 )
 
+// testToken has the shape of a real bot token.
+var testToken = "123456789:" + strings.Repeat("A", 35)
+
+// setAPIEnv sets every variable a run needs, with the api engine, so a test
+// starts from a known state.
+func setAPIEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("TELEGRAM_TOKEN", testToken)
+	t.Setenv("ALLOWED_UIDS", "42")
+	t.Setenv("TRANSCRIBE_ENGINE", "api")
+	t.Setenv("WHISPER_URL", "http://localhost:18000/v1")
+	t.Setenv("HEX_BIN", "")
+	t.Setenv("TELEGRAM_API_URL", "")
+	t.Setenv("SETTINGS_FILE", "")
+}
+
+// hexProgram writes a small executable file and returns its path.
+func hexProgram(t *testing.T, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hex")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestParseUIDs(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  string
 		want []int64
 	}{
-		{"empty", "", nil},
 		{"one", "42", []int64{42}},
 		{"spaces", " 1 , 2 ,3 ", []int64{1, 2, 3}},
-		{"empty entries", "1,,2", []int64{1, 2}},
-		{"trailing comma", "1,2,", []int64{1, 2}},
+		{"two", "1,2", []int64{1, 2}},
 	}
 
 	for _, tc := range cases {
@@ -38,104 +62,187 @@ func TestParseUIDs(t *testing.T) {
 	}
 }
 
-func TestParseUIDsRejectsText(t *testing.T) {
-	if _, err := ParseUIDs("1,leo"); err == nil {
-		t.Fatal("want an error for a name that is not a user ID")
+func TestParseUIDsRejectsBadEntries(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"empty value", ""},
+		{"empty entry", "1,,2"},
+		{"trailing comma", "1,2,"},
+		{"text", "1,leo"},
+		{"zero", "0"},
+		{"negative", "-5"},
+		{"spaces only", "  "},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseUIDs(tc.raw); err == nil {
+				t.Fatalf("ParseUIDs(%q) gave no error", tc.raw)
+			}
+		})
 	}
 }
 
-func TestLoadRejectsAMalformedWhisperURL(t *testing.T) {
+func TestLoadAcceptsTheAPIEngine(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("TRANSCRIBE_ENGINE", "api")
-	t.Setenv("WHISPER_URL", "localhost:18000")
+	setAPIEnv(t)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	if cfg.Engine != EngineAPI || cfg.HexBin != "" {
+		t.Fatalf("engine = %q, hex bin = %q", cfg.Engine, cfg.HexBin)
+	}
+	if cfg.WhisperURL != "http://localhost:18000/v1" {
+		t.Fatalf("whisper url = %q", cfg.WhisperURL)
+	}
+	if len(cfg.AllowedUIDs) != 1 || cfg.AllowedUIDs[0] != 42 {
+		t.Fatalf("uids = %v", cfg.AllowedUIDs)
+	}
+}
+
+func TestLoadAcceptsTheHexEngineInAnyCase(t *testing.T) {
+	hexBin := hexProgram(t, 0o755)
+	t.Chdir(t.TempDir())
+	setAPIEnv(t)
+	t.Setenv("TRANSCRIBE_ENGINE", " HeX ")
+	t.Setenv("WHISPER_URL", "")
+	t.Setenv("HEX_BIN", hexBin)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Engine != EngineHex || cfg.HexBin != hexBin {
+		t.Fatalf("engine = %q, hex bin = %q", cfg.Engine, cfg.HexBin)
+	}
+	if cfg.WhisperURL != "" {
+		t.Fatalf("whisper url = %q, want no default", cfg.WhisperURL)
+	}
+}
+
+func TestLoadReportsEveryMissingSetting(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, key := range []string{
+		"TELEGRAM_TOKEN", "ALLOWED_UIDS", "TRANSCRIBE_ENGINE", "WHISPER_URL",
+		"HEX_BIN", "TELEGRAM_API_URL", "SETTINGS_FILE",
+	} {
+		t.Setenv(key, "")
+	}
 
 	_, err := Load()
-	if err == nil || !strings.Contains(err.Error(), "WHISPER_URL") {
-		t.Fatalf("got %v, want a WHISPER_URL error", err)
+	if err == nil {
+		t.Fatal("want an error")
+	}
+
+	want := `fix these settings before starting: TELEGRAM_TOKEN is required; ` +
+		`ALLOWED_UIDS is required (comma-separated user IDs); ` +
+		`TRANSCRIBE_ENGINE is required: set it to "api" or "hex"`
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+}
+
+func TestLoadReportsEveryBadSettingAtOnce(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("TELEGRAM_TOKEN", "123:abc")
+	t.Setenv("ALLOWED_UIDS", "1,leo")
+	t.Setenv("TRANSCRIBE_ENGINE", "deepgram")
+	t.Setenv("WHISPER_URL", "localhost:18000")
+	t.Setenv("HEX_BIN", "")
+	t.Setenv("TELEGRAM_API_URL", "localhost:8081")
+	t.Setenv("SETTINGS_FILE", "data/users.json")
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	for _, want := range []string{
+		"TELEGRAM_TOKEN", "ALLOWED_UIDS", "TRANSCRIBE_ENGINE",
+		"WHISPER_URL", "TELEGRAM_API_URL", "SETTINGS_FILE",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to name %s", err, want)
+		}
+	}
+}
+
+func TestLoadRejectsAMalformedToken(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setAPIEnv(t)
+	t.Setenv("TELEGRAM_TOKEN", "123:abc")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "TELEGRAM_TOKEN") {
+		t.Fatalf("got %v, want a TELEGRAM_TOKEN error", err)
 	}
 }
 
 func TestLoadRejectsAMissingToken(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("TRANSCRIBE_ENGINE", "api")
-	t.Setenv("WHISPER_URL", "http://localhost:18000/v1")
+	setAPIEnv(t)
+	t.Setenv("TELEGRAM_TOKEN", "   ")
 
-	if _, err := Load(); err == nil {
-		t.Fatal("want an error when TELEGRAM_TOKEN is empty")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "TELEGRAM_TOKEN is required") {
+		t.Fatalf("got %v, want a TELEGRAM_TOKEN error", err)
 	}
 }
 
-func TestLoadKeepsSettingsOutOfTheWorkingDirectory(t *testing.T) {
+func TestLoadRejectsJunkUIDs(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("SETTINGS_FILE", "")
-	t.Setenv("TRANSCRIBE_ENGINE", "api")
-	t.Setenv("WHISPER_URL", "http://localhost:18000/v1")
+	setAPIEnv(t)
+	t.Setenv("ALLOWED_UIDS", "1,leo")
 
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-
-	if !filepath.IsAbs(cfg.SettingsFile) {
-		t.Fatalf("settings path %q is not absolute", cfg.SettingsFile)
-	}
-	here, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.HasPrefix(cfg.SettingsFile, here) {
-		t.Fatalf("settings path %q points into the working directory", cfg.SettingsFile)
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "ALLOWED_UIDS") {
+		t.Fatalf("got %v, want an ALLOWED_UIDS error", err)
 	}
 }
 
-func TestLoadKeepsAnExplicitSettingsFile(t *testing.T) {
+func TestLoadRejectsAnUnknownEngine(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("SETTINGS_FILE", "data/users.json")
-	t.Setenv("TRANSCRIBE_ENGINE", "api")
-	t.Setenv("WHISPER_URL", "http://localhost:18000/v1")
+	setAPIEnv(t)
+	t.Setenv("TRANSCRIBE_ENGINE", "deepgram")
 
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("load: %v", err)
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "TRANSCRIBE_ENGINE") {
+		t.Fatalf("got %v, want a TRANSCRIBE_ENGINE error", err)
 	}
-	if cfg.SettingsFile != "data/users.json" {
-		t.Fatalf("settings file = %q", cfg.SettingsFile)
+	for _, want := range []string{"api", "hex"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to name %s", err, want)
+		}
 	}
 }
 
-func TestLoadKeepsAnEmptyAPIKeyEmpty(t *testing.T) {
+func TestLoadRejectsHexWithoutHEXBin(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("WHISPER_API_KEY", "")
-	t.Setenv("TRANSCRIBE_ENGINE", "api")
-	t.Setenv("WHISPER_URL", "http://localhost:18000/v1")
+	setAPIEnv(t)
+	t.Setenv("TRANSCRIBE_ENGINE", "hex")
+	t.Setenv("WHISPER_URL", "")
 
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if cfg.WhisperAPIKey != "" {
-		t.Fatalf("api key = %q, want empty so no header is sent", cfg.WhisperAPIKey)
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "HEX_BIN") {
+		t.Fatalf("got %v, want a HEX_BIN error", err)
 	}
 }
 
-// hexProgram writes a small executable file and returns its path.
-func hexProgram(t *testing.T, mode os.FileMode) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "hex")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), mode); err != nil {
-		t.Fatal(err)
+func TestLoadRejectsAMissingHexProgram(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setAPIEnv(t)
+	t.Setenv("TRANSCRIBE_ENGINE", "hex")
+	t.Setenv("WHISPER_URL", "")
+	t.Setenv("HEX_BIN", filepath.Join(t.TempDir(), "no-hex"))
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("got %v, want a HEX_BIN error", err)
 	}
-	return path
 }
 
 func TestPickEngine(t *testing.T) {
@@ -193,62 +300,97 @@ func TestPickEngineRejectsAMissingEngineAndNamesBothValues(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsAMissingEngine(t *testing.T) {
+func TestLoadRejectsAMalformedWhisperURL(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("TRANSCRIBE_ENGINE", "")
+	setAPIEnv(t)
+	t.Setenv("WHISPER_URL", "localhost:18000")
 
 	_, err := Load()
-	if err == nil || !strings.Contains(err.Error(), "TRANSCRIBE_ENGINE") {
-		t.Fatalf("got %v, want a TRANSCRIBE_ENGINE error", err)
+	if err == nil || !strings.Contains(err.Error(), "WHISPER_URL") {
+		t.Fatalf("got %v, want a WHISPER_URL error", err)
 	}
 }
 
-func TestLoadRejectsAnUnknownEngine(t *testing.T) {
+func TestLoadRejectsANonHTTPURL(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("TRANSCRIBE_ENGINE", "deepgram")
+	setAPIEnv(t)
+	t.Setenv("WHISPER_URL", "ftp://example.com/v1")
 
 	_, err := Load()
-	if err == nil || !strings.Contains(err.Error(), "TRANSCRIBE_ENGINE") {
-		t.Fatalf("got %v, want a TRANSCRIBE_ENGINE error", err)
-	}
-	for _, want := range []string{"api", "hex"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error = %q, want it to name %s", err, want)
-		}
+	if err == nil || !strings.Contains(err.Error(), "WHISPER_URL") {
+		t.Fatalf("got %v, want a WHISPER_URL error", err)
 	}
 }
 
-func TestLoadAcceptsHexInAnyCase(t *testing.T) {
-	hexBin := hexProgram(t, 0o755)
+func TestLoadRejectsAMalformedTelegramAPIURL(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("TRANSCRIBE_ENGINE", " HeX ")
-	t.Setenv("HEX_BIN", hexBin)
+	setAPIEnv(t)
+	t.Setenv("TELEGRAM_API_URL", "localhost:8081")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "TELEGRAM_API_URL") {
+		t.Fatalf("got %v, want a TELEGRAM_API_URL error", err)
+	}
+}
+
+func TestLoadRejectsARelativeSettingsFile(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setAPIEnv(t)
+	t.Setenv("SETTINGS_FILE", "data/users.json")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("got %v, want an absolute path error", err)
+	}
+}
+
+func TestLoadKeepsAnExplicitSettingsFile(t *testing.T) {
+	want := filepath.Join(t.TempDir(), "users.json")
+	t.Chdir(t.TempDir())
+	setAPIEnv(t)
+	t.Setenv("SETTINGS_FILE", want)
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.Engine != EngineHex || cfg.HexBin != hexBin {
-		t.Fatalf("engine = %q, hex bin = %q", cfg.Engine, cfg.HexBin)
+	if cfg.SettingsFile != want {
+		t.Fatalf("settings file = %q, want %q", cfg.SettingsFile, want)
 	}
 }
 
-func TestLoadRejectsHexWithoutHEXBin(t *testing.T) {
+func TestLoadKeepsSettingsOutOfTheWorkingDirectory(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("TELEGRAM_TOKEN", "123:abc")
-	t.Setenv("ALLOWED_UIDS", "1")
-	t.Setenv("TRANSCRIBE_ENGINE", "hex")
-	t.Setenv("HEX_BIN", "")
+	setAPIEnv(t)
 
-	_, err := Load()
-	if err == nil || !strings.Contains(err.Error(), "HEX_BIN") {
-		t.Fatalf("got %v, want a HEX_BIN error", err)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	if !filepath.IsAbs(cfg.SettingsFile) {
+		t.Fatalf("settings path %q is not absolute", cfg.SettingsFile)
+	}
+	here, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(cfg.SettingsFile, here) {
+		t.Fatalf("settings path %q points into the working directory", cfg.SettingsFile)
+	}
+}
+
+func TestLoadKeepsAnEmptyAPIKeyEmpty(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setAPIEnv(t)
+	t.Setenv("WHISPER_API_KEY", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.WhisperAPIKey != "" {
+		t.Fatalf("api key = %q, want empty so no header is sent", cfg.WhisperAPIKey)
 	}
 }
 
