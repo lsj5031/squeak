@@ -388,7 +388,7 @@ func (b *Bot) showModels(ctx context.Context, msg *models.Message) {
 	if len(installed) == 0 {
 		text := "No models available. Check the WHISPER_URL setting."
 		if b.isHex() {
-			text = "No models are installed in Hex. Run `hex model install <id>` on the machine."
+			text = "No models available. Check that HEX_BIN points at a working hex program and that it lists models."
 		}
 		b.editText(ctx, msg.Chat.ID, status.ID, text, nil)
 		return

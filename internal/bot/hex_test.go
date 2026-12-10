@@ -2,12 +2,16 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/go-telegram/bot/models"
 
 	"github.com/lsj5031/squeak/internal/engine"
+	apiengine "github.com/lsj5031/squeak/internal/engine/api"
 	"github.com/lsj5031/squeak/internal/settings"
 )
 
@@ -199,6 +203,55 @@ func TestHelpAndStartNameTheEngine(t *testing.T) {
 		if strings.Contains(text, "WHISPER_URL") || strings.Contains(text, "/opt/homebrew") {
 			t.Fatalf("reply = %q, want no config values", text)
 		}
+	}
+}
+
+// TestModelListSaysWhatToCheckPerEngine checks the reply when no model can be
+// listed. Each engine names its own setting, and never the other one.
+func TestModelListSaysWhatToCheckPerEngine(t *testing.T) {
+	whisper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	}))
+	defer whisper.Close()
+
+	apiHarness := newHarnessWith(t, Options{AllowedUIDs: []int64{42}}, apiengine.New(whisper.URL+"/v1", "dummy"))
+	apiHarness.deliver(&models.Message{Text: "/model"})
+
+	hexHarness := newHarnessWith(t, Options{AllowedUIDs: []int64{42}}, &stubEngine{})
+	hexHarness.deliver(&models.Message{Text: "/model"})
+
+	cases := []struct {
+		name    string
+		edited  []string
+		want    string
+		notWant string
+	}{
+		{
+			name:    "api",
+			edited:  apiHarness.edited(),
+			want:    "No models available. Check the WHISPER_URL setting.",
+			notWant: "HEX_BIN",
+		},
+		{
+			name:    "hex",
+			edited:  hexHarness.edited(),
+			want:    "No models available. Check that HEX_BIN points at a working hex program and that it lists models.",
+			notWant: "WHISPER_URL",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.edited) != 1 {
+				t.Fatalf("edited = %q, want one reply", tc.edited)
+			}
+			if tc.edited[0] != tc.want {
+				t.Fatalf("reply = %q, want %q", tc.edited[0], tc.want)
+			}
+			if strings.Contains(tc.edited[0], tc.notWant) {
+				t.Fatalf("reply = %q, want no %s", tc.edited[0], tc.notWant)
+			}
+		})
 	}
 }
 
