@@ -3,6 +3,17 @@
 One entry per decision, newest first. Every entry gives the date, the question,
 the answer, the reason, and who decided.
 
+## 2026-12-12 — No live text while transcribing
+
+**Question:** Should the reply message show the text while a file is still
+being transcribed?
+**Answer:** No. The progress message stays as it is (`Processing: …`, or
+`Transcribing…` with Hex) until the whole text is ready.
+**Reason:** Hex transcribes in one call and prints nothing before it ends, so
+there is no partial text to show. The split of a long result already works, and
+Leo does not want the extra edits.
+**Decided by:** Leo
+
 ## 2026-12-12 — Local Bot API files come from the disk
 
 **Question:** Why did a voice note fail with `download failed: 404 Not Found`
