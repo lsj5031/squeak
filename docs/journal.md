@@ -3,6 +3,15 @@
 One entry per decision, newest first. Every entry gives the date, the question,
 the answer, the reason, and who decided.
 
+## 2026-12-12 — The Bot API server binds to loopback only
+
+**Question:** Which address should the local Bot API server listen on?
+**Answer:** `127.0.0.1` only, through `--http-ip-address=127.0.0.1` in
+`bin/start-bot-api.sh`.
+**Reason:** The default bind is `*:8081`, so any host on Leo's network could
+reach a server that holds the bot's api credentials and serves files.
+**Decided by:** Leo
+
 ## 2026-12-11 — Local Bot API server as a watched agent
 
 **Question:** How should the local Bot API server start on this Mac, with the

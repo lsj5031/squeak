@@ -30,4 +30,5 @@ exec "$HOME/bin/telegram-bot-api" \
   --api-id="$API_ID" \
   --api-hash="$API_HASH" \
   --http-port=8081 \
+  --http-ip-address=127.0.0.1 \
   --dir="$DATA_DIR"

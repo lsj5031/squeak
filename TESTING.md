@@ -31,7 +31,9 @@ Step 4 needs this server. Set it up once:
 2. `launchctl bootstrap gui/501 ~/Library/LaunchAgents/nz.liu.telegram-bot-api.plist`
    → no output. The server listens on port 8081 and restarts if it stops. Its
    log is `~/Library/Logs/squeak/botapi.log`.
-3. `curl -s http://127.0.0.1:8081` → an answer, not a connection error.
+3. `curl -s http://127.0.0.1:8081` → an answer, not a connection error. Check the
+   bind with `lsof -nP -iTCP:8081 -sTCP:LISTEN` → `TCP 127.0.0.1:8081 (LISTEN)`,
+   never `*:8081`.
 4. Add `TELEGRAM_API_URL=http://127.0.0.1:8081` to `.env`, then restart squeak
    (`kill <pid>`, then the `nohup` line). Only then is the 2 GiB cap active: the
    start line shows `max_file_bytes=2147483648`.
