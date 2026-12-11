@@ -21,3 +21,21 @@ Run these steps in this order on a Mac. Each step says what you should see.
    one error line names `HEX_BIN`. Now also clear `TRANSCRIBE_ENGINE` → the
    same exit, with every problem in one message.
 7. **Stop.** Ctrl+C → `squeak stopped`.
+
+## Start the local Bot API server
+
+Step 4 needs this server. Set it up once:
+
+1. Fill `API_ID` and `API_HASH` in `~/.config/squeak/botapi.env` (from
+   https://my.telegram.org). Never commit or paste these two values.
+2. `launchctl bootstrap gui/501 ~/Library/LaunchAgents/nz.liu.telegram-bot-api.plist`
+   → no output. The server listens on port 8081 and restarts if it stops. Its
+   log is `~/Library/Logs/squeak/botapi.log`.
+3. `curl -s http://127.0.0.1:8081` → an answer, not a connection error.
+4. Add `TELEGRAM_API_URL=http://127.0.0.1:8081` to `.env`, then restart squeak
+   (`kill <pid>`, then the `nohup` line). Only then is the 2 GiB cap active: the
+   start line shows `max_file_bytes=2147483648`.
+
+Until both values are set, the agent prints
+`botapi.env: API_ID and API_HASH must be set` and exits 1, so do not load it
+before the file is filled.

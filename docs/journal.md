@@ -3,6 +3,19 @@
 One entry per decision, newest first. Every entry gives the date, the question,
 the answer, the reason, and who decided.
 
+## 2026-12-11 — Local Bot API server as a watched agent
+
+**Question:** How should the local Bot API server start on this Mac, with the
+api_id and api_hash kept out of chat?
+**Answer:** Prebuilt binary at `~/bin/telegram-bot-api`, the two values in
+`~/.config/squeak/botapi.env` (mode 600), a guard script
+`bin/start-bot-api.sh`, and a launchd agent `nz.liu.telegram-bot-api` with
+`RunAtLoad` and `KeepAlive`.
+**Reason:** Leo fills the two values himself, so no secret goes through chat.
+The guard exits 1 with one clear line while the values are empty, which is why
+the agent is not loaded yet: launchd would restart it every 10 s for nothing.
+**Decided by:** Leo
+
 ## 2026-12-10 — Prebuilt local Bot API server
 
 **Question:** How should the local Bot API server be run for testing?
