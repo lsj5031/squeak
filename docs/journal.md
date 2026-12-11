@@ -3,6 +3,18 @@
 One entry per decision, newest first. Every entry gives the date, the question,
 the answer, the reason, and who decided.
 
+## 2026-12-12 — Local Bot API files come from the disk
+
+**Question:** Why did a voice note fail with `download failed: 404 Not Found`
+when the bot talked to the local Bot API server?
+**Answer:** With `--local`, the server names an absolute path on its own disk
+and does not serve `/file/bot<token>/…` over HTTP, so `download` reads that
+path directly, and waits until the server has written the whole file.
+**Reason:** The link the Bot API client builds answers 404 for every path form
+on this server, so no file could ever arrive while `TELEGRAM_API_URL` was set.
+The wait keeps a half-written file from being transcribed.
+**Decided by:** Leo
+
 ## 2026-12-12 — The Bot API server binds to loopback only
 
 **Question:** Which address should the local Bot API server listen on?

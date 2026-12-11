@@ -37,6 +37,13 @@ type fakeTelegram struct {
 	editStatus     int
 	editFailures   int
 	editRetryAfter int
+
+	// filePath is what getFile names. An absolute path is what a local Bot
+	// API server gives.
+	filePath string
+	// noHTTPFiles makes every download link answer 404, as a local server
+	// does: its files are only on disk.
+	noHTTPFiles bool
 }
 
 func (f *fakeTelegram) sentSnapshot() []string {
@@ -116,19 +123,29 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/getFile"):
 		f.mu.Lock()
 		size := len(f.audio)
+		path := f.filePath
 		f.mu.Unlock()
+		if path == "" {
+			path = "voice/voice.ogg"
+		}
 		writeResult(w, map[string]any{
 			"file_id":        "voice-1",
 			"file_unique_id": "unique-1",
 			"file_size":      size,
-			"file_path":      "voice/voice.ogg",
+			"file_path":      path,
 		})
 
 	case r.Method == http.MethodGet:
-		// Every download link serves the same body.
+		// Every download link serves the same body, unless this server keeps
+		// its files for the disk only.
 		f.mu.Lock()
 		data := f.audio
+		refuse := f.noHTTPFiles
 		f.mu.Unlock()
+		if refuse {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write(data)
 

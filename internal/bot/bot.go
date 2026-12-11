@@ -911,19 +911,11 @@ func (b *Bot) download(ctx context.Context, j *job) (string, int64, error) {
 		return "", 0, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.api.FileDownloadLink(file), nil)
+	body, err := b.fileBody(ctx, file)
 	if err != nil {
 		return "", 0, err
 	}
-	resp, err := b.http.Do(req)
-	if err != nil {
-		return "", 0, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("download failed: %s", resp.Status)
-	}
+	defer body.Close()
 
 	tmp, err := tempFile(j.filename)
 	if err != nil {
@@ -931,7 +923,7 @@ func (b *Bot) download(ctx context.Context, j *job) (string, int64, error) {
 	}
 	path := tmp.Name()
 
-	size, err := io.Copy(tmp, io.LimitReader(resp.Body, b.maxFileSize+1))
+	size, err := io.Copy(tmp, io.LimitReader(body, b.maxFileSize+1))
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
@@ -949,6 +941,62 @@ func (b *Bot) download(ctx context.Context, j *job) (string, int64, error) {
 		return "", 0, fmt.Errorf("the download was empty")
 	}
 	return path, size, nil
+}
+
+// localFileWait is how long to wait for a local Bot API server to finish
+// writing a file it has already named.
+const localFileWait = 10 * time.Minute
+
+// fileBody gives the bytes of a file that getFile named. A local Bot API
+// server keeps files on its own disk, hands out the absolute path, and does
+// not serve that path over HTTP, so read it there. Every other server names a
+// relative path, and that one is fetched over HTTP.
+func (b *Bot) fileBody(ctx context.Context, f *models.File) (io.ReadCloser, error) {
+	if filepath.IsAbs(f.FilePath) {
+		return waitForLocalFile(ctx, f.FilePath, f.FileSize)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.api.FileDownloadLink(f), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := b.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("download failed: %s", resp.Status)
+	}
+	return resp.Body, nil
+}
+
+// waitForLocalFile opens a file the local Bot API server is still writing. The
+// server gives the path before the download ends, so wait until the size it
+// promised arrives, or, when it names no size, until the file stops growing.
+func waitForLocalFile(ctx context.Context, path string, want int64) (io.ReadCloser, error) {
+	deadline := time.Now().Add(localFileWait)
+	last := int64(-1)
+	for {
+		if f, err := os.Open(path); err == nil {
+			if info, err := f.Stat(); err == nil {
+				size := info.Size()
+				if want > 0 && size == want || want <= 0 && size > 0 && size == last {
+					return f, nil
+				}
+				last = size
+			}
+			f.Close()
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("the local Bot API server did not finish writing %s", path)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // tempFile makes a temporary file with the same extension as name, so a tool
