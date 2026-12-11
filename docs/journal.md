@@ -3,6 +3,15 @@
 One entry per decision, newest first. Every entry gives the date, the question,
 the answer, the reason, and who decided.
 
+## 2026-12-10 — Prebuilt local Bot API server
+
+**Question:** How should the local Bot API server be run for testing?
+**Answer:** Prebuilt macOS arm64 binary from SwissCore92/telegram-bot-api-bin
+v10.3, checked by sha256, with compile-from-source kept as a footnote.
+**Reason:** No Docker and no compile step, so the large-file path is tested in
+minutes. Docs and `TESTING.md` only; no code behaviour changed.
+**Decided by:** Leo
+
 ## 2026-12-10 — The 20 MB file limit
 
 **Question:** Should squeak drop the 20 MB limit on files from Telegram?

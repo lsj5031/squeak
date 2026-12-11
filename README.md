@@ -164,16 +164,50 @@ only gives the limit, because there is no other way out left.
 
 ### Run a local Bot API server
 
-Get `api_id` and `api_hash` from <https://my.telegram.org>, then start
-`telegram-bot-api` beside squeak:
+Use a prebuilt binary. You do not need Docker, and you do not need to compile.
+squeak needs this server running beside it only for files over 20 MB; a
+smaller file works with the public API alone.
 
-```bash
-telegram-bot-api --local \
-  --api-id=<your api id> \
-  --api-hash=<your api hash> \
-  --http-port=8081 \
-  --dir=/var/lib/telegram-bot-api
-```
+1. Download the archive for Apple Silicon from the
+   [v10.3 release](https://github.com/SwissCore92/telegram-bot-api-bin/releases/tag/v10.3),
+   and the checksum file that sits next to it. On an Intel Mac, take
+   `telegram-bot-api-v10.3-macos-amd64.tar.gz` instead.
+
+   ```bash
+   curl -LO https://github.com/SwissCore92/telegram-bot-api-bin/releases/download/v10.3/telegram-bot-api-v10.3-macos-arm64.tar.gz
+   curl -LO https://github.com/SwissCore92/telegram-bot-api-bin/releases/download/v10.3/telegram-bot-api-v10.3-macos-arm64.tar.gz.sha256
+   ```
+
+2. Check the archive against the published sha256. It must print `OK`:
+
+   ```bash
+   shasum -a 256 -c telegram-bot-api-v10.3-macos-arm64.tar.gz.sha256
+   ```
+
+3. Unpack it, then remove the quarantine flag that macOS puts on downloads.
+   The binary is ready to run as it is: it is arm64 and it is executable.
+
+   ```bash
+   tar -xzf telegram-bot-api-v10.3-macos-arm64.tar.gz
+   xattr -d com.apple.quarantine telegram-bot-api-v10.3-macos-arm64/telegram-bot-api
+   ./telegram-bot-api-v10.3-macos-arm64/telegram-bot-api --version   # Bot API 10.3
+   ```
+
+   If `xattr` says `No such xattr`, the flag is already gone and nothing is
+   wrong.
+
+4. Get `api_id` and `api_hash` from <https://my.telegram.org>, then start the
+   server beside squeak. The flags are the same as for a compiled binary:
+
+   ```bash
+   mkdir -p "$HOME/.local/share/telegram-bot-api"
+
+   ./telegram-bot-api-v10.3-macos-arm64/telegram-bot-api --local \
+     --api-id=<your api id> \
+     --api-hash=<your api hash> \
+     --http-port=8081 \
+     --dir="$HOME/.local/share/telegram-bot-api"
+   ```
 
 - `--local` lets the server hand files on this machine to a bot.
 - `--http-port` is the port squeak talks to. 8081 is the usual choice.
@@ -186,8 +220,10 @@ local server also makes the upload faster, because the file goes from Telegram
 to the local server and from there to squeak over the loopback address, so it
 does not cross the internet twice.
 
-See the [Bot API server guide](https://github.com/tdlib/telegram-bot-api) for
-build steps and the other flags.
+> **Footnote: compile from source.** To build it yourself instead, follow the
+> [Bot API server guide](https://github.com/tdlib/telegram-bot-api). You need
+> CMake, a C++ compiler and OpenSSL, and the build takes a while. The result is
+> the same program, with the same flags.
 
 ## Build and test
 
@@ -196,6 +232,8 @@ go build ./...
 go test ./...
 go vet ./...
 ```
+
+`TESTING.md` has a short manual checklist for a run on a real Mac.
 
 The test suite includes a smoke test that runs the whole flow against a fake
 Telegram API and a fake Whisper server, so no token and no GPU are needed.
