@@ -3,6 +3,24 @@
 One entry per decision, newest first. Every entry gives the date, the question,
 the answer, the reason, and who decided.
 
+## 2026-12-12 — squeak runs under launchd
+
+**Question:** How should squeak stay up on Leo's Mac?
+**Answer:** As the launchd agent `nz.liu.squeak`, from
+`~/Library/LaunchAgents/nz.liu.squeak.plist`, with `RunAtLoad` and `KeepAlive`
+both true and `ThrottleInterval` 10. `WorkingDirectory` is this repo and
+`ProgramArguments` is the absolute path to `./squeak`, so it reads the same
+`.env` as before: `TELEGRAM_API_URL=http://127.0.0.1:8081` and the 2 GiB cap.
+The log is `~/Library/Logs/squeak.log`. Stop it with
+`launchctl bootout gui/$(id -u)/nz.liu.squeak`, start it with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/nz.liu.squeak.plist`,
+and restart it with `launchctl kickstart -k gui/$(id -u)/nz.liu.squeak`.
+**Reason:** The hand-started `nohup` instance died on reboot and on a crash,
+and one had run 6 h 40 min with no one to start it again. **The `nohup` line is
+replaced: do not start squeak by hand.** launchd starts it at login and starts
+it again if it exits. It needs `nz.liu.telegram-bot-api` up for the 2 GiB cap.
+**Decided by:** Leo
+
 ## 2026-12-12 — No live text while transcribing
 
 **Question:** Should the reply message show the text while a file is still

@@ -35,8 +35,10 @@ Step 4 needs this server. Set it up once:
    bind with `lsof -nP -iTCP:8081 -sTCP:LISTEN` → `TCP 127.0.0.1:8081 (LISTEN)`,
    never `*:8081`.
 4. Add `TELEGRAM_API_URL=http://127.0.0.1:8081` to `.env`, then restart squeak
-   (`kill <pid>`, then the `nohup` line). Only then is the 2 GiB cap active: the
-   start line shows `max_file_bytes=2147483648`.
+   with `launchctl kickstart -k gui/$(id -u)/nz.liu.squeak`. Do not use `nohup`:
+   launchd owns it now (see `docs/journal.md`). Only then is the 2 GiB cap
+   active: the start line in `~/Library/Logs/squeak.log` shows
+   `max_file_bytes=2147483648`.
 
 Until both values are set, the agent prints
 `botapi.env: API_ID and API_HASH must be set` and exits 1, so do not load it
